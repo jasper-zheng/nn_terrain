@@ -9,7 +9,7 @@
 #define CUDA torch::kCUDA
 #define MPS torch::kMPS
 
-FCPPN::FCPPN() : m_loaded(0), m_device(CPU) {
+FCPPN::FCPPN() : m_device(CPU) {
     at::init_num_threads();
   }
 
@@ -101,6 +101,20 @@ void Backend::use_gpu(bool value) {
   m_model.to(m_device);
 }
 
+// Swaps in another network, keeping the device and the dataset.
+void FCPPN::set_model(FourierCPPN model) {
+    std::unique_lock<std::mutex> model_lock(m_model_mutex);
+    model->to(m_device);
+    m_model = model;
+    reset_optimizer();
+}
+
+void FCPPN::set_dataset(torch::Tensor coords, torch::Tensor latents) {
+    std::unique_lock<std::mutex> model_lock(m_model_mutex);
+    m_coords = coords;
+    m_latents = latents;
+}
+
 void FCPPN::use_gpu(bool value) {
     std::unique_lock<std::mutex> model_lock(m_model_mutex);
     if (value) {
@@ -118,57 +132,62 @@ void FCPPN::use_gpu(bool value) {
         m_device = CPU;
     }
     m_model->to(m_device);
-    sample_tensor = sample_tensor.to(m_device);
-    model_lock.unlock();
+    reset_optimizer(); // its state is still on the old device
 }
 
-bool FCPPN::save(std::string save_path, std::string save_name, int m_in_dim, int m_out_dim,
-                    int m_cmax, float m_gauss_scale, int m_mapping_size) {
+// train_for() sets the learning rate.
+void FCPPN::reset_optimizer() {
+    m_optimizer = std::make_unique<torch::optim::Adam>(m_model->parameters());
+}
+
+void FCPPN::save(const std::string &path, const terrain_shape &shape) {
+    std::unique_lock<std::mutex> model_lock(m_model_mutex);
+    m_model->to(CPU);
     try {
-        m_model->to(CPU);
-        // TODO: this is not a save path:
         torch::serialize::OutputArchive archive;
         m_model->save(archive);
-        
-        archive.write("m_in_dim", torch::tensor(m_in_dim));
-        archive.write("m_out_dim", torch::tensor(m_out_dim));
-        archive.write("m_cmax", torch::tensor(m_cmax));
-        archive.write("m_gauss_scale", torch::tensor(m_gauss_scale));
-        archive.write("m_mapping_size", torch::tensor(m_mapping_size));
 
-        // Save the archive to the specified file path
-        std::string src_path_str = (std::filesystem::path(save_path) / save_name).string();
-        archive.save_to(src_path_str);
-        
+        archive.write("m_in_dim", torch::tensor(shape.in_dim));
+        archive.write("m_out_dim", torch::tensor(shape.out_dim));
+        archive.write("m_cmax", torch::tensor(shape.c_max));
+        archive.write("m_gauss_scale", torch::tensor(shape.gauss_scale));
+        archive.write("m_mapping_size", torch::tensor(shape.mapping_size));
+
+        archive.save_to(path);
+    } catch (...) {
         m_model->to(m_device);
-        return true;
-    } catch (const std::exception &e) {
-        m_model->to(m_device);
-        throw e;
-        return false;
+        throw;
     }
+    m_model->to(m_device);
 }
 
-void FCPPN::init_optimizer(float lr) {
-    optimizer.reset();
-    optimizer = std::make_unique<torch::optim::Adam>(m_model->parameters(), lr);
-    optimizer_init = true;
-}
+// Trains for a number of epochs and returns the mean loss. Ends early if the network is swapped for another.
+float FCPPN::train_for(int epochs, int batch_size, double lr) {
+    std::unique_lock<std::mutex> data_lock(m_model_mutex);
+    auto dataset = LatentDataset(m_coords, m_latents).map(torch::data::transforms::Stack<>());
+    data_lock.unlock();
+    auto data_loader = torch::data::make_data_loader(std::move(dataset), torch::data::DataLoaderOptions().batch_size(batch_size));
 
-float FCPPN::train_for(int epoch){
+    FourierCPPN model{nullptr}; // the one this call trains
     size_t batch_count = 0;
     float loss_log = 0.0;
-    for (int i(0); i < epoch; i++){
+    for (int i(0); i < epochs; i++){
         for (auto& batch : *data_loader) {
             // Lock per batch (not per cycle) so the audio thread's try_lock in
-            // cppn_infer keeps succeeding and the live latent updates during
+            // terrain_base::infer keeps succeeding and the live latent updates during
             // training. PReLU/Linear-only net => train()/eval() forward are
             // identical, so an interleaved audio read between batches is safe.
             torch::Tensor loss;
             {
                 std::unique_lock<std::mutex> model_lock(m_model_mutex);
+                if (batch_count == 0) {
+                    model = m_model;
+                } else if (model.ptr() != m_model.ptr()) {
+                    return loss_log / batch_count;
+                }
                 m_model->train();
-                optimizer->zero_grad();
+                m_optimizer->param_groups()[0].options().set_lr(lr);
+                m_optimizer->zero_grad();
                 torch::Tensor batch_data = batch.data.to(m_device);
                 torch::Tensor prediction = m_model->forward(batch_data);
 
@@ -177,7 +196,7 @@ float FCPPN::train_for(int epoch){
                 loss = torch::mse_loss(prediction, batch_target);
                 loss.backward();
 
-                optimizer->step();
+                m_optimizer->step();
                 m_model->eval();
             }
             // sync the scalar loss outside the lock to avoid stalling inference

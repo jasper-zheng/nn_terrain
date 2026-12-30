@@ -107,37 +107,37 @@ public:
   void use_gpu(bool value);
 };
 
-class FCPPN{
+// The sizes of a terrain's network. They are saved with it in a checkpoint.
+struct terrain_shape {
+    int in_dim, out_dim, c_max;
+    float gauss_scale;
+    int mapping_size;
+};
+
+// A terrain's network, and what it takes to train it. Lives as long as the Max object, which can swap in
+// another network at any time. The audio, training, plotting and main threads all use it, and
+// m_model_mutex guards everything in it.
+class FCPPN {
 public:
     FourierCPPN m_model{nullptr};
-    int m_loaded;
     std::mutex m_model_mutex;
     c10::DeviceType m_device;
-    bool optimizer_init = false;
-    std::unique_ptr<torch::optim::Adam> optimizer;
-    at::Tensor sample_tensor;
-    
+
     FCPPN();
-    
-    std::unique_ptr<torch::data::StatelessDataLoader<torch::data::datasets::MapDataset<LatentDataset, torch::data::transforms::Stack<torch::data::Example<>>>, torch::data::samplers::RandomSampler>> data_loader;
-    
-    bool create(int in_dim, int out_dim, int c_max, float gauss_scale, int mapping_size){
-        try{
-            m_model = FourierCPPN(in_dim, out_dim, c_max, gauss_scale, mapping_size);
-            m_loaded = 1;
-            m_model->eval();
-            return true;
-        } catch (const std::exception &e) {
-            std::cerr << e.what() << '\n';
-            return false;
-        }
-    }
-    bool is_loaded() { return m_loaded; }
+
+    void set_model(FourierCPPN model);
+    void set_dataset(torch::Tensor coords, torch::Tensor latents);
     void use_gpu(bool value);
-    bool save(std::string save_path, std::string save_name, int m_in_dim, int m_out_dim, int m_cmax, float m_gauss_scale, int m_mapping_size);
-    void init_optimizer(float lr);
-    float train_for(int epochs);
+    void save(const std::string &path, const terrain_shape &shape);
+    float train_for(int epochs, int batch_size, double lr);
+
+private:
+    std::unique_ptr<torch::optim::Adam> m_optimizer;
+    torch::Tensor m_coords, m_latents; // {points, dimensions}
+
+    void reset_optimizer();
 };
+
 
 
 

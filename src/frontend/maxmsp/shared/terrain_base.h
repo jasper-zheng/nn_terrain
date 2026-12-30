@@ -5,9 +5,12 @@
 #include "c74_min.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -55,6 +58,23 @@ inline std::string package_folder([[maybe_unused]] const char* bundle_id) {
 #endif    // MAC_VERSION
 }
 
+inline std::string with_extension(const std::string &checkpoint) {
+    return checkpoint.ends_with(".pt") ? checkpoint : checkpoint + ".pt";
+}
+
+// libtorch's messages go on with a stack trace.
+inline std::string first_line(const std::exception &e) {
+    const std::string text = e.what();
+    return text.substr(0, text.find('\n'));
+}
+
+// The dictionary under a key of another. Throws if there is none.
+inline min_dict sub_dictionary(min_dict &parent, const std::string &key) {
+    const atom entry = parent.at(key);
+    error(entry.a_type != c74::max::A_OBJ, key + " isn't a dictionary");
+    return min_dict(entry);
+}
+
 // The arguments that all three objects take. This is only their documentation, setup() reads them.
 struct terrain_arguments {
     object_base* owner;
@@ -94,13 +114,17 @@ public:
 
     // LAYOUT
     virtual void create_signal_ports() = 0;                     // calls add_inlet() and add_outlet()
-    virtual int in_channel(int voice, int dimension) const = 0; // the audio channel of a control dimension
+    virtual int in_channel(int voice, int dimension) const = 0; // the audio channel of a control dimension, or -1 if it has none
     virtual int out_channel(int voice, int dimension) const = 0; // the audio channel of a latent dimension
 
     // Max's questions about multichannel cables, for objects with an mc_operator<>.
     // The second returns whether the outlets' channel counts may have changed.
     virtual long outlet_channels(long outlet) { return 1; }
     virtual bool inlet_channels_changed(long inlet, long channels) { return false; }
+
+    // Audio channels come one inlet after another. An inlet has one until Max says otherwise.
+    std::vector<int> m_inlet_channels;
+    int first_channel(int inlet) const { return std::accumulate(m_inlet_channels.begin(), m_inlet_channels.begin() + inlet, 0); }
 
     // INLETS OUTLETS
     // Signal outlets come first, then the plot outlet and the log outlet.
@@ -117,12 +141,14 @@ public:
 
     bool cppn_init = false;
 
-    int m_in_dim{2}, m_out_dim{8}, m_cmax{128}, m_mapping_size{256};
+    int m_in_dim{2}, m_out_dim{8}; // fixed, because the inlets and outlets depend on them
+    int m_cmax{128}, m_mapping_size{256};
     float m_gauss_scale{0.1};
 
     void setup(const atoms &args);
-    bool load_param_from_file(string model_path, torch::serialize::InputArchive &archive);
-    bool create_model(torch::serialize::InputArchive *checkpoint);
+    bool ready();
+    terrain_shape open_checkpoint(string path, torch::serialize::InputArchive &archive);
+    void create_model(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint);
 
     // AUDIO PERFORM
     // Runs the network on one control point per voice every m_buffer_size samples.
@@ -137,7 +163,7 @@ public:
     void infer();
 
     // BACKGROUND THREADS
-    bool m_should_stop{false};
+    std::atomic<bool> m_should_stop{false};
     std::unique_ptr<std::thread> m_train_thread, m_plot_thread;
     std::binary_semaphore m_should_train_lock{0}, m_should_plot_lock{0};
     std::binary_semaphore m_finish_train_lock{1}, m_finish_plot_lock{1};
@@ -149,20 +175,22 @@ public:
     min_dict sampled_dict{symbol(true)};
     min_dict terrain_dict{symbol(true)};
     float x_lo_prev{0.0}, x_hi_prev{0.0}, y_lo_prev{0.0}, y_hi_prev{0.0};
-    int x_res_prev{0}, y_res_prev{0}, plot_resolution_prev{0}, c_prev{0};
+    int x_res_prev{0}, y_res_prev{0}, plot_resolution_prev{0};
     void sample_interval(float x_lo, float x_hi, int x_res,
                          float y_lo, float y_hi, int y_res, int c);
-    void create_sample_tensor();
+    at::Tensor create_sample_tensor();
+
+    // What to plot, for the plot thread. A lock of its own, so the main thread never waits for a plot or for training.
+    std::mutex m_plot_mutex;
+    at::Tensor m_plot_points; // {rows, columns, 2}
+    int m_plot_channel{0};
 
     // TRAINING DATA
-    at::Tensor training_coords;
-    at::Tensor training_latents;
-
     min_dict training_data = {symbol(true)};
     min_dict coord_dict = {symbol(true)};
     min_dict latent_dict = {symbol(true)};
-    int coord_len = 0;
-    int latent_len = 0;
+
+    void load_trajectories(min_dict &dataset, const string &key, min_dict &destination, const char *kind);
 
     bool dataset_updated = true;
 
@@ -171,10 +199,10 @@ public:
     min_dict dataset_lt_dict {symbol(true)};
     atoms dataset_summary;
 
-    atoms create_dataloader();
+    atoms create_dataset();
 
-    int total_epochs = 0;
-    float loss_log = 0.0f;
+    std::atomic<int> total_epochs{0};
+    std::atomic<float> loss_log{0.0f};
 
     // ATTRIBUTES AND MESSAGES
     attribute<bool> enable_cppn {this, "enable_terrain", false, title{"Enable Terrain"},
@@ -186,6 +214,9 @@ public:
 
     message<> m_sample_interval {this, "plot_interval", "Sample the terrain across a closed interval to plot into the GUI, only 2D interval dimension is supported at the moment.   <br /><br />Args:  <br />1D [not implemented]: lo, hi, resolution;  <br />2D: values at left, top, right, bottom, x_resolution, y_resolution, latent_channel (optional, default 0)",
         MIN_FUNCTION {
+            if (!ready()) {
+                return {};
+            }
             if (args.size() == 3) {
                 cerr << "plot_interval: 1D sampling not implemented" << endl;
                 return {};
@@ -233,45 +264,33 @@ public:
     message<> dictionary { this, "dictionary",
         "Use a dictionary to gather training data for the terrain (will replace what has been loaded before). ",
         MIN_FUNCTION {
-            c74::max::t_symbol    **keys = NULL;
-            long        numkeys = 0;
-
-            min_dict d = {args[0]};
-            c74::max::dictionary_getkeys(d.m_instance, &numkeys, &keys);
-
-            for (int i = 0; i < numkeys; i++){
-                string key_str = std::string(keys[i]->s_name);
-                atom d_data = d[key_str];
-                min_dict d_data_dict = {d_data};
-                atom count = c74::max::dictionary_getentrycount(d_data_dict.m_instance);
-
-                if (key_str == "coordinates"){
-                    coord_len = count;
-                    if (coord_len == 0) {
-                        coord_dict.clear();
-                    } else {
-                        coord_dict = d_data_dict;
-                        cout << coord_len << " spatial trajectories loaded." << endl;
-                    }
-                    dataset_updated = true;
-                } else if (key_str == "latents"){
-                    latent_len = count;
-                    if (latent_len==0){
-                        latent_dict.clear();
-                    } else {
-                        latent_dict = d_data_dict;
-                        cout << latent_len << " latent trajectories loaded." << endl;
-                    }
-                    dataset_updated = true;
-                } else if (key_str == "anchors"){
-
-                } else {
-                    cerr << "unknown key, or some dictionaries are empty: " << key_str << endl;
-                }
+            if (!ready()) {
+                return {};
             }
-            // freeing memory for keys
-            if (keys){
-                c74::max::dictionary_freekeys(d.m_instance, numkeys, keys);
+            try {
+                min_dict d = {args[0]}; // throws if Max has no dictionary of this name
+
+                c74::max::t_symbol    **keys = NULL;
+                long        numkeys = 0;
+                c74::max::dictionary_getkeys(d.m_instance, &numkeys, &keys);
+
+                for (int i = 0; i < numkeys; i++){
+                    const string key = keys[i]->s_name;
+                    if (key == "coordinates"){
+                        load_trajectories(d, key, coord_dict, "spatial");
+                    } else if (key == "latents"){
+                        load_trajectories(d, key, latent_dict, "latent");
+                    } else if (key != "anchors"){
+                        cerr << "unknown key: " << key << endl;
+                    }
+                }
+                // freeing memory for keys
+                if (keys){
+                    c74::max::dictionary_freekeys(d.m_instance, numkeys, keys);
+                }
+            } catch (const std::exception &e) {
+                cerr << e.what() << endl;
+                return {};
             }
             training_data.touch();
             log_outlet().send("dataset","dictionary", training_data.name());
@@ -281,14 +300,21 @@ public:
 
     message<> model_summary {this, "model_summary", "Model summary",
         MIN_FUNCTION {
+            if (!ready()) {
+                return {};
+            }
             min_dict net_args_dict {symbol(true)};
+            int64_t parameter_count = 0;
+            for (const auto &weights : cppn_model->m_model->parameters()) {
+                parameter_count += weights.numel();
+            }
 
             net_args_dict["input_dimension"] = m_in_dim;
             net_args_dict["output_dimension"] = m_out_dim;
             net_args_dict["gaussian_scale"] = m_gauss_scale;
             net_args_dict["number_of_channels"] = m_cmax;
             net_args_dict["features_size"] = m_mapping_size;
-            net_args_dict["number_of_parameters"] = static_cast<int>(cppn_model->m_model->parameters().size());
+            net_args_dict["number_of_parameters"] = static_cast<int>(parameter_count);
 
             log_outlet().send("summary", "dictionary", net_args_dict.name());
             return {};
@@ -297,9 +323,12 @@ public:
 
     message<> dataset_summary_m {this, "dataset_summary", "Coordinates-latents pairs summary",
         MIN_FUNCTION {
+            if (!ready()) {
+                return {};
+            }
             try{
                 if (dataset_updated){
-                    dataset_summary = create_dataloader();
+                    dataset_summary = create_dataset();
                 }
                 if (dataset_summary[0] == 0){
                     cwarn << "no data loaded" << endl;
@@ -332,9 +361,8 @@ public:
     attribute<bool> cppn_gpu{this, "gpu", false,
         description{"Enable / disable gpu usage when available"},
         setter{ MIN_FUNCTION {
-            if (cppn_init && cppn_model->is_loaded()){
+            if (cppn_init){
                 cppn_model->use_gpu(bool(args[0]));
-                cppn_model->init_optimizer(static_cast<float>(lr));
             }
             return args;
         }}
@@ -342,29 +370,29 @@ public:
 
     message<> new_cppn {this, "new", "Create a new terrain model.   <br /><br />Args:  <br />path (optional): path to a model checkpoint, if not given, a new model will be created;  <br />gaussian_scale: Gaussian scale of the neural network;  <br />network_channel: number of channels in the neural network's fully connected layers;  <br />feature_size: size of the random Fourier feature mapping.",
         MIN_FUNCTION {
-            torch::serialize::InputArchive archive;
-
-            if (args.size() != 3 && args.size() != 1) {
-                cerr << "wrong number of argments" << endl;
+            if (!ready()) {
                 return {};
             }
-            if (args.size() == 1) {
-                if (args[0].a_type != c74::max::A_SYM) {
-                    cerr << "argument should be a path" << endl;
-                    return {};
+            try {
+                if (args.size() == 3) {
+                    create_model({m_in_dim, m_out_dim, int(args[1]), float(args[0]), int(args[2])}, nullptr);
+                } else if (args.size() != 1) {
+                    error("wrong number of arguments");
+                } else if (args[0].a_type != c74::max::A_SYM) {
+                    error("argument should be a path");
+                } else {
+                    torch::serialize::InputArchive archive;
+                    const string path = args[0];
+                    const auto shape = open_checkpoint(path, archive);
+                    if (shape.in_dim != m_in_dim || shape.out_dim != m_out_dim) {
+                        error(path + " has " + std::to_string(shape.in_dim) + " control and " + std::to_string(shape.out_dim)
+                              + " latent dimensions, but this terrain has " + std::to_string(m_in_dim) + " and " + std::to_string(m_out_dim));
+                    }
+                    create_model(shape, &archive);
                 }
-                std::string model_path = std::string(args[0]);
-                if (!load_param_from_file(model_path, archive)) {
-                    cerr << "error loading model from file: " << model_path << endl;
-                    return {};
-                }
-            } else {
-                m_gauss_scale = float(args[0]);
-                m_cmax = int(args[1]);
-                m_mapping_size = int(args[2]);
-            }
-            if (create_model(args.size() == 1 ? &archive : nullptr)) {
                 cout << "terrain setup finished" << endl;
+            } catch (const std::exception &e) {
+                cerr << "new: " << first_line(e) << endl;
             }
             return {};
         }
@@ -372,13 +400,12 @@ public:
 
     message<> train_cycle {this, "train", "Train the terrain model with one batch",
         MIN_FUNCTION {
-            if (!cppn_model->optimizer_init){
-                cerr << "optimizer not initialized" << endl;
+            if (!ready()) {
                 return {};
             }
             if (dataset_updated){
                 try{
-                    dataset_summary = create_dataloader();
+                    dataset_summary = create_dataset();
                     if (dataset_summary[0]==0){
                         cerr << "no data loaded" << endl;
                         return {};
@@ -397,8 +424,8 @@ public:
     timer<timer_options::defer_delivery> m_train_timer { this,
         MIN_FUNCTION {
             if (m_finish_train_lock.try_acquire()) {
-                log_outlet().send("loss", loss_log);
-                log_outlet().send("epoch", total_epochs);
+                log_outlet().send("loss", loss_log.load());
+                log_outlet().send("epoch", total_epochs.load());
             }
             if (m_finish_plot_lock.try_acquire()) {
                 atom count = c74::max::dictionary_getentrycount(terrain_dict.m_instance);
@@ -442,19 +469,16 @@ public:
 
     message<> save_cppn {this, "checkpoint", "Checkpoint and save the terrain model",
         MIN_FUNCTION {
-            if (!cppn_init){
+            if (!ready()) {
                 return {};
             }
-            std::string saved_name = std::to_string(saving_name);
-            if (saved_name.substr(saved_name.length() - 3) != ".pt"){
-                saved_name = saved_name + ".pt";
-            }
+            const std::string folder = std::to_string(external_path);
+            const std::string saved_name = with_extension(std::to_string(saving_name));
             try {
-                if(cppn_model->save(std::to_string(external_path), saved_name, m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size)){
-                    cout << saved_name << " saved to: " << std::to_string(external_path) << endl;
-                }
+                cppn_model->save((std::filesystem::path(folder) / saved_name).string(), {m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size});
+                cout << saved_name << " saved to: " << folder << endl;
             } catch (const std::exception &e) {
-                cerr << "error saving the model:" << e.what() << endl;
+                cerr << "error saving the model: " << first_line(e) << endl;
             }
             return {};
         }
@@ -470,6 +494,7 @@ template <class T, class operator_type>
 void terrain_base<T, operator_type>::setup(const atoms &args) {
     using c74::max::A_LONG, c74::max::A_FLOAT, c74::max::A_SYM;
     torch::serialize::InputArchive archive;
+    terrain_shape shape{m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size};
 
     if (args.empty()) {
         return;
@@ -479,11 +504,7 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
             cerr << "argument should be a path" << endl;
             return;
         }
-        std::string model_path = std::string(args[0]);
-        if (!load_param_from_file(model_path, archive)) {
-            cerr << "error loading model from file: " << model_path << endl;
-            return;
-        }
+        shape = open_checkpoint(args[0], archive);
     }
     if (args.size() >= 2) {
         if (args[0].a_type != A_LONG || args[1].a_type != A_LONG) {
@@ -494,30 +515,30 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
             cerr << "control_dim should be positive integers <= 6, latent_dim should be positive integers <= 1024" << endl;
             return;
         }
-        m_in_dim = int(args[0]);
-        m_out_dim = int(args[1]);
+        shape.in_dim = int(args[0]);
+        shape.out_dim = int(args[1]);
     }
     if (args.size() >= 3) {
-        if (args[2].a_type != A_FLOAT) {
-            cerr << "third arg should be a float" << endl;
+        if (args[2].a_type != A_FLOAT && args[2].a_type != A_LONG) {
+            cerr << "third arg should be a number" << endl;
             return;
         }
         if (!(float(args[2]) >= 0 && float(args[2]) <= 10)) {
-            cerr << "third arg should be non-negative float <= 10" << endl;
+            cerr << "third arg should be between 0 and 10" << endl;
             return;
         }
-        m_gauss_scale = float(args[2]);
+        shape.gauss_scale = float(args[2]);
     }
     if (args.size() >= 4) {
         if (args[3].a_type != A_LONG) {
             cerr << "fourth arg be an integer" << endl;
             return;
         }
-        if (int(args[3]) > 1024) {
+        if (int(args[3]) < 1 || int(args[3]) > 1024) {
             cerr << "fourth arg should be positive integers <= 1024" << endl;
             return;
         }
-        m_cmax = int(args[3]);
+        shape.c_max = int(args[3]);
     }
     if (args.size() >= 5) {
         if (args[4].a_type != A_LONG) {
@@ -528,7 +549,7 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
             cerr << "fifth arg should be positive integers between [16, 2048]" << endl;
             return;
         }
-        m_mapping_size = int(args[4]);
+        shape.mapping_size = int(args[4]);
     }
     if (args.size() >= 6) {
         m_buffer_size = power_ceil(int(args[5]));
@@ -538,19 +559,19 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
         return;
     }
 
-    if (!create_model(args.size() == 1 ? &archive : nullptr)) {
-        return;
-    }
+    cppn_model = std::make_unique<FCPPN>();
+    create_model(shape, args.size() == 1 ? &archive : nullptr);
+    m_in_dim = shape.in_dim;
+    m_out_dim = shape.out_dim;
     cppn_init = true;
 
     create_signal_ports();
+    m_inlet_channels.assign(m_inlets.size(), 1);
     add_outlet("(dictionary) plotted interval", "dictionary");
     add_outlet("(message) logging information, route option: summary, dataset, dataset_length, epoch, loss", "message");
     set_voices(m_voices);
 
     external_path = package_folder(T::bundle_id);
-
-    create_sample_tensor();
 
     training_data["coordinates"] = coord_dict;
     training_data["latents"] = latent_dict;
@@ -568,10 +589,6 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
 
 template <class T, class operator_type>
 terrain_base<T, operator_type>::~terrain_base() {
-    terrain_dict.clear();
-    latent_dict.clear();
-    coord_dict.clear();
-
     m_should_stop = true;
     if (m_train_thread){
         m_train_thread->join();
@@ -580,65 +597,54 @@ terrain_base<T, operator_type>::~terrain_base() {
         m_plot_thread->join();
     }
     m_train_timer.stop();
+
+    terrain_dict.clear();
+    latent_dict.clear();
+    coord_dict.clear();
 }
 
-// Opens a checkpoint and takes the network's dimensions from it.
+// Whether setup() worked. If not, there is no network and there are no outlets, so messages must do nothing.
 template <class T, class operator_type>
-bool terrain_base<T, operator_type>::load_param_from_file(string model_path, torch::serialize::InputArchive &archive) {
-    if (model_path.substr(model_path.length() - 3) != ".pt")
-        model_path = model_path + ".pt";
-    min_path m_path = min_path(model_path);
+bool terrain_base<T, operator_type>::ready() {
+    if (!cppn_init) {
+        cerr << "this terrain isn't set up, check its arguments" << endl;
+    }
+    return cppn_init;
+}
 
+// Opens a checkpoint and returns the sizes of its network. Throws if it can't.
+template <class T, class operator_type>
+terrain_shape terrain_base<T, operator_type>::open_checkpoint(string path, torch::serialize::InputArchive &archive) {
+    path = with_extension(path);
     try {
-        // Load the archive from the specified file path
-        archive.load_from(std::string(m_path));
+        archive.load_from(std::string(min_path(path)));
 
-        // Load initialization arguments
-        torch::Tensor in_dim_tensor, out_dim_tensor, c_max_tensor, gauss_scale_tensor, mapping_size_tensor;
-        archive.read("m_in_dim", in_dim_tensor);
-        archive.read("m_out_dim", out_dim_tensor);
-        archive.read("m_cmax", c_max_tensor);
-        archive.read("m_gauss_scale", gauss_scale_tensor);
-        archive.read("m_mapping_size", mapping_size_tensor);
-
-        m_in_dim = in_dim_tensor.item<int>();
-        m_out_dim = out_dim_tensor.item<int>();
-        m_cmax = c_max_tensor.item<int>();
-        m_gauss_scale = gauss_scale_tensor.item<float>();
-        m_mapping_size = mapping_size_tensor.item<int>();
-    } catch (const std::exception& e) {
-        cerr << "Error loading from checkpoint: " << e.what() << endl;
-        return false;
+        auto read = [&](const char *key) {
+            torch::Tensor value;
+            archive.read(key, value);
+            return value.item();
+        };
+        return {read("m_in_dim").toInt(), read("m_out_dim").toInt(), read("m_cmax").toInt(),
+                read("m_gauss_scale").toFloat(), read("m_mapping_size").toInt()};
+    } catch (const std::exception &e) {
+        throw std::runtime_error("can't load " + path + ": " + first_line(e));
     }
-    return true;
 }
 
-// Replaces the network with a new one of the current dimensions, with a checkpoint's weights if given.
+// Swaps in a new network, with a checkpoint's weights if given. If this throws, the old network stays.
 template <class T, class operator_type>
-bool terrain_base<T, operator_type>::create_model(torch::serialize::InputArchive *checkpoint) {
-    cppn_model.reset();
-    cppn_model = std::make_unique<FCPPN>();
-
-    if (!cppn_model->create(m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size)) {
-        cerr << "error during creating model" << endl;
-        error();
-        return false;
-    }
-
+void terrain_base<T, operator_type>::create_model(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint) {
+    FourierCPPN model(shape.in_dim, shape.out_dim, shape.c_max, shape.gauss_scale, shape.mapping_size);
     if (checkpoint) {
-        try{
-            cppn_model->m_model->load(*checkpoint);
-        } catch (const std::exception& e) {
-            cerr << "Error loading weights: " << e.what() << endl;
-            return false;
-        }
+        model->load(*checkpoint);
     }
+    model->eval();
+    model->forward(torch::ones({1, shape.in_dim}, torch::kFloat)); // throws if the network can't run
+    cppn_model->set_model(model);
 
-    cppn_model->m_model->eval();
-    cppn_model->m_model->forward(torch::ones({1, m_in_dim}, torch::kFloat)); // throws if the network can't run
-
-    cppn_model->init_optimizer(static_cast<float>(lr));
-    return true;
+    m_cmax = shape.c_max;
+    m_gauss_scale = shape.gauss_scale;
+    m_mapping_size = shape.mapping_size;
 }
 
 // AUDIO PERFORM
@@ -665,7 +671,9 @@ void terrain_base<T, operator_type>::operator()(audio_bundle input, audio_bundle
         // each control point is the first sample of this signal vector
         for (int v(0); v < m_voices; v++){
             for (int d(0); d < m_in_dim; d++){
-                m_points[v * m_in_dim + d] = static_cast<float>(*input.samples(in_channel(v, d)));
+                const int channel = in_channel(v, d);
+                const bool exists = channel >= 0 && channel < input.channel_count();
+                m_points[v * m_in_dim + d] = exists ? static_cast<float>(*input.samples(channel)) : 0.0f;
             }
         }
         infer();
@@ -710,8 +718,27 @@ void terrain_base<T, operator_type>::infer() {
 
 // TRAINING
 
+// Replaces the coordinates or the latents with those in a dictionary, {trajectory: {dimension: values}}.
 template <class T, class operator_type>
-atoms terrain_base<T, operator_type>::create_dataloader() {
+void terrain_base<T, operator_type>::load_trajectories(min_dict &dataset, const string &key, min_dict &destination, const char *kind) {
+    try {
+        min_dict trajectories = sub_dictionary(dataset, key);
+        const int count = static_cast<int>(c74::max::dictionary_getentrycount(trajectories.m_instance));
+        if (count == 0) {
+            destination.clear();
+        } else {
+            destination = trajectories;
+            cout << count << " " << kind << " trajectories loaded." << endl;
+        }
+        dataset_updated = true;
+    } catch (const std::exception &e) {
+        cerr << e.what() << endl;
+    }
+}
+
+// Turns the trajectories into training data. Returns its size, shapes and ranges for dataset_summary, or {0}.
+template <class T, class operator_type>
+atoms terrain_base<T, operator_type>::create_dataset() {
     int coord_count = static_cast<int>(c74::max::dictionary_getentrycount(coord_dict.m_instance));
     int latent_count = static_cast<int>(c74::max::dictionary_getentrycount(latent_dict.m_instance));
 
@@ -737,84 +764,76 @@ atoms terrain_base<T, operator_type>::create_dataloader() {
     std::vector<at::Tensor> latent_trim;
 
     for (int i(0); i < traj_len; i++){
+        const std::string trajectory = std::to_string(i+1);
+        min_dict c_seg_dict = sub_dictionary(coord_dict, trajectory);
+        min_dict l_seg_dict = sub_dictionary(latent_dict, trajectory);
 
-        std::vector<float> coords;
-        std::vector<float> latents;
-
-        int point_count = 0;
-        atom c_data = coord_dict[std::to_string(i+1)];
-        min_dict c_seg_dict = {c_data};
-        atoms seg_c_atoms_tp = c_seg_dict["0"];
-
-        atom l_data = latent_dict[std::to_string(i+1)];
-        min_dict l_seg_dict = {l_data};
-        atoms seg_l_atoms_tp = l_seg_dict["0"];
-
-        point_count = seg_c_atoms_tp.size() > seg_l_atoms_tp.size() ? seg_l_atoms_tp.size() : seg_c_atoms_tp.size();
-
+        int coord_dim_here = static_cast<int>(c74::max::dictionary_getentrycount(c_seg_dict.m_instance));
         int latent_dim_here = static_cast<int>(c74::max::dictionary_getentrycount(l_seg_dict.m_instance));
 
         if (m_out_dim != latent_dim_here){
             cerr << "latents dimension " << latent_dim_here << " doesn't match latent_dim" << endl;
             return {{0}};
         }
+        if (coord_dim_here < m_in_dim){
+            cerr << "coordinates dimension " << coord_dim_here << " is less than control_dim " << m_in_dim << endl;
+            return {{0}};
+        }
+
+        // [dimension][point]. Only use as many points as every dimension has.
+        std::vector<atoms> coords, latents;
+        size_t point_count = SIZE_MAX;
         for (int k(0); k < m_in_dim; k++){
-            atoms seg_c_atoms;
-            try {
-                seg_c_atoms = c_seg_dict[std::to_string(k)];
-            } catch (const std::exception &e) {
-                cerr << "error getting coordinates from dictionary: " << e.what() << endl;
-                return {{0}};
-            }
-            for (int j(0); j < point_count; j++){
-                coords.push_back(static_cast<float>(seg_c_atoms[j]));
-            }
+            coords.push_back(c_seg_dict.at(std::to_string(k)));
+            point_count = std::min(point_count, coords.back().size());
         }
         for (int k(0); k < m_out_dim; k++){
-            atoms seg_l_atoms;
-            try {
-                seg_l_atoms = l_seg_dict[std::to_string(k)];
-            } catch (const std::exception &e) {
-                cerr << "error getting latents from dictionary: " << e.what() << endl;
-                return {{0}};
-            }
-            for (int j(0); j < point_count; j++){
-                latents.push_back(static_cast<float>(seg_l_atoms[j]));
-            }
+            latents.push_back(l_seg_dict.at(std::to_string(k)));
+            point_count = std::min(point_count, latents.back().size());
         }
-        coord_trim.push_back(torch::from_blob(coords.data(), {m_in_dim, point_count}, torch::kFloat).clone());
-        latent_trim.push_back(torch::from_blob(latents.data(), {m_out_dim, point_count}, torch::kFloat).clone());
-        dataset_len += point_count;
+
+        auto to_tensor = [&](const std::vector<atoms> &dimensions) {
+            std::vector<float> values;
+            for (const auto &dimension : dimensions){
+                for (size_t j(0); j < point_count; j++){
+                    values.push_back(static_cast<float>(dimension[j]));
+                }
+            }
+            const auto rows = static_cast<int64_t>(dimensions.size()), columns = static_cast<int64_t>(point_count);
+            return torch::from_blob(values.data(), {rows, columns}, torch::kFloat).clone();
+        };
+        coord_trim.push_back(to_tensor(coords));
+        latent_trim.push_back(to_tensor(latents));
+        dataset_len += static_cast<int>(point_count);
     }
 
-    if (coord_trim.size() == 0 || latent_trim.size() == 0){
-        cerr << "error converting to tensor" << endl;
+    if (dataset_len == 0){
+        cerr << "the trajectories are empty" << endl;
         return {{0}};
     }
-    training_coords = torch::cat(coord_trim, 1).permute({1,0});
-    training_latents = torch::cat(latent_trim, 1).permute({1,0});
+    // {points, dimensions}
+    at::Tensor training_coords = torch::cat(coord_trim, 1).permute({1,0});
+    at::Tensor training_latents = torch::cat(latent_trim, 1).permute({1,0});
 
     std::vector<int> traj_info = {
         static_cast<int>(training_coords.size(0)),
         static_cast<int>(training_coords.size(1))
     };
     std::vector<float> traj_range_info = {
-        training_coords.min().template item<float>(),
-        training_coords.max().template item<float>()
+        training_coords.min().item<float>(),
+        training_coords.max().item<float>()
     };
     std::vector<int> lat_info = {
         static_cast<int>(training_latents.size(0)),
         static_cast<int>(training_latents.size(1))
     };
     std::vector<float> lat_range_info = {
-        training_latents.min().template item<float>(),
-        training_latents.max().template item<float>()
+        training_latents.min().item<float>(),
+        training_latents.max().item<float>()
     };
 
-    auto dataset = LatentDataset(training_coords, training_latents).map(torch::data::transforms::Stack<>());
-    log_outlet().send("dataset_length", static_cast<float>(dataset.size().value()));
-    cppn_model->data_loader = torch::data::make_data_loader(std::move(dataset),
-                                                            torch::data::DataLoaderOptions().batch_size(batch_size).drop_last(false));
+    log_outlet().send("dataset_length", static_cast<float>(dataset_len));
+    cppn_model->set_dataset(training_coords, training_latents);
     dataset_updated = false;
 
     return {{
@@ -837,7 +856,7 @@ void terrain_base<T, operator_type>::train_loop() {
     while (!m_should_stop) {
         if (m_should_train_lock.try_acquire_for(std::chrono::milliseconds(100))) {
             try {
-                loss_log = cppn_model->train_for(epoch_per_cycle);
+                loss_log = cppn_model->train_for(epoch_per_cycle, batch_size, lr);
                 total_epochs += epoch_per_cycle;
                 m_finish_train_lock.release();
             } catch (const std::exception &e) {
@@ -853,40 +872,36 @@ template <class T, class operator_type>
 void terrain_base<T, operator_type>::plot_loop() {
     while (!m_should_stop) {
         if (m_should_plot_lock.try_acquire_for(std::chrono::milliseconds(100))) {
+            while (m_should_plot_lock.try_acquire()) {} // only draw the latest of the requests so far
+            std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
+            at::Tensor points = m_plot_points;
+            const int c = m_plot_channel;
+            plot_lock.unlock();
+
             terrain_dict.clear();
             std::unique_lock<std::mutex> model_lock(cppn_model->m_model_mutex);
             c10::InferenceMode guard; // plotting only needs forward; skip autograd
-            int c = c_prev;
-            bool multi_channel = c + 4 < m_out_dim ? plot_colour : false;
+            bool multi_channel = plot_colour && c + 4 <= m_out_dim;
+
+            // one latent channel of a row of points
+            auto append_channel = [](min_dict &to, int key, const at::Tensor &latents, int channel) {
+                at::Tensor values = latents.index({torch::indexing::Slice(), channel}).to(torch::kCPU).contiguous();
+                atoms result(values.data_ptr<float>(), values.data_ptr<float>() + values.numel());
+                c74::max::dictionary_appendatoms(to.m_instance, symbol(key), result.size(), &result[0]);
+            };
             try {
-                if (multi_channel){
-                    for (int i(0); i < cppn_model->sample_tensor.size(0); i++){ // y
+                points = points.to(cppn_model->m_device);
+                for (int i(0); i < points.size(0); i++){ // y
+                    at::Tensor tensor_in = points.index({i});
+                    at::Tensor tensor_out = cppn_model->m_model->forward(tensor_in).to(torch::kFloat);
+                    if (multi_channel){
                         min_dict row_dict = {};
-                        at::Tensor tensor_in = cppn_model->sample_tensor.index({i});
-                        at::Tensor tensor_out = cppn_model->m_model->forward(tensor_in).to(torch::kFloat);
-
                         for (int j(0); j < 4; j++){
-
-                            at::Tensor a_out = tensor_out.index({torch::indexing::Slice(), c+j}).to(torch::kCPU);
-
-                            auto ten_out_ptr = a_out.contiguous().data_ptr<float>();
-                            atoms result(ten_out_ptr, ten_out_ptr + cppn_model->sample_tensor.size(1));
-
-                            symbol skey{j};
-                            c74::max::dictionary_appendatoms(row_dict.m_instance, skey, result.size(), &result[0]);
+                            append_channel(row_dict, j, tensor_out, c+j);
                         }
                         terrain_dict[std::to_string(i)] = row_dict;
-                    }
-                } else {
-                    for (int i(0); i < cppn_model->sample_tensor.size(0); i++){ // y
-                        at::Tensor tensor_in = cppn_model->sample_tensor.index({i});
-                        at::Tensor tensor_out = cppn_model->m_model->forward(tensor_in).to(torch::kFloat);
-                        tensor_out = tensor_out.index({torch::indexing::Slice(), c}).to(torch::kCPU);
-                        auto ten_out_ptr = tensor_out.contiguous().data_ptr<float>();
-                        atoms result(ten_out_ptr, ten_out_ptr + cppn_model->sample_tensor.size(1));
-
-                        symbol skey{i};
-                        c74::max::dictionary_appendatoms(terrain_dict.m_instance, skey, result.size(), &result[0]);
+                    } else {
+                        append_channel(terrain_dict, i, tensor_out, c);
                     }
                 }
                 m_finish_plot_lock.release();
@@ -910,21 +925,26 @@ void terrain_base<T, operator_type>::sample_interval(float x_lo, float x_hi, int
         x_res_prev = x_res;
         y_res_prev = y_res;
         plot_resolution_prev = plot_resolution;
-        create_sample_tensor();
+        at::Tensor points = create_sample_tensor();
+        std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
+        m_plot_points = points;
     }
     if (c < 0 || c >= m_out_dim){
         cerr << "latent channel out of range" << endl;
         return;
     }
-    c_prev = c;
-    if (cppn_model->sample_tensor.numel() == 0){
+    if (!m_plot_points.defined() || m_plot_points.numel() == 0){
         return;
     }
+    std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
+    m_plot_channel = c;
+    plot_lock.unlock();
     m_should_plot_lock.release();
 }
 
+// The points of the current interval, or an undefined tensor if its size makes no sense.
 template <class T, class operator_type>
-void terrain_base<T, operator_type>::create_sample_tensor() {
+at::Tensor terrain_base<T, operator_type>::create_sample_tensor() {
     vector<float> tensor_in_data;
 
     float x_stride = (x_hi_prev-x_lo_prev)/x_res_prev;
@@ -942,7 +962,7 @@ void terrain_base<T, operator_type>::create_sample_tensor() {
 
     if (tensor_in_data.size() != canvas_size){
         cerr << "tensor_in_data size mismatch: " << tensor_in_data.size() << ", " << canvas_size << endl;
-        return;
+        return {};
     }
-    cppn_model->sample_tensor = torch::from_blob(tensor_in_data.data(), {canvas_height, canvas_width, 2}, torch::kFloat).clone().to(cppn_model->m_device);
+    return torch::from_blob(tensor_in_data.data(), {canvas_height, canvas_width, 2}, torch::kFloat).clone();
 }

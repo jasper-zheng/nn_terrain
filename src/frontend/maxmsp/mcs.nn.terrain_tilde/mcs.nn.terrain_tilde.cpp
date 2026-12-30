@@ -35,12 +35,19 @@ public:
         }
     }
 
-    int in_channel(int voice, int dimension) const override { return voice * m_in_dim + dimension; }
+    // An inlet can have too few channels. An unconnected one has a single silent channel.
+    int in_channel(int voice, int dimension) const override {
+        return dimension < m_inlet_channels[voice] ? first_channel(voice) + dimension : -1;
+    }
     int out_channel(int voice, int dimension) const override { return voice * m_out_dim + dimension; }
 
     long outlet_channels(long outlet) override { return outlet < m_voices ? m_out_dim : 1; }
 
     bool inlet_channels_changed(long inlet, long channels) override {
+        if (inlet < 0 || inlet >= (long)m_inlet_channels.size()) {
+            return false;
+        }
+        m_inlet_channels[inlet] = channels;
         if (channels != m_in_dim) {
             cerr << "invalid channel number for input " << inlet << "; should be " << m_in_dim << endl;
         }

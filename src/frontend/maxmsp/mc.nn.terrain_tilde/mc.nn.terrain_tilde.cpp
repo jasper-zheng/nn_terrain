@@ -1,7 +1,5 @@
 #include "../shared/terrain_base.h"
 
-#include <numeric>
-
 // One inlet per control dimension and one outlet per latent dimension, with one channel per voice.
 // There are as many voices as the inlet with the fewest channels has.
 class mc_nn_terrain : public terrain_base<mc_nn_terrain, mc_operator<>> {
@@ -11,12 +9,9 @@ public:
 
     terrain_arguments m_argument_docs{this};
 
-    std::vector<int> m_inlet_channels;
-
     mc_nn_terrain(const atoms &args = {}) { setup(args); }
 
     void create_signal_ports() override {
-        m_inlet_channels.assign(m_in_dim, 1);
         for (int d(0); d < m_in_dim; d++) {
             add_inlet("(multichannelsignal) control dimension " + std::to_string(d) + " (channels = batch)", "multichannelsignal");
         }
@@ -25,10 +20,7 @@ public:
         }
     }
 
-    int in_channel(int voice, int dimension) const override {
-        const auto first = m_inlet_channels.begin();
-        return std::accumulate(first, first + dimension, voice); // after the earlier inlets' channels
-    }
+    int in_channel(int voice, int dimension) const override { return first_channel(dimension) + voice; }
     int out_channel(int voice, int dimension) const override { return dimension * m_voices + voice; }
 
     long outlet_channels(long outlet) override { return outlet < m_out_dim ? m_voices : 1; }
