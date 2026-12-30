@@ -37,7 +37,7 @@ find_package(Torch REQUIRED)
 set(
 SOURCE_FILES
 	nn.terrain_tilde.cpp
-    	"../shared/circular_buffer.h"
+	"../shared/terrain_base.h"
 	"../shared/utils.h"
 	"../shared/min_path.h"
 	"../shared/min_dictionary.h"
@@ -58,7 +58,7 @@ add_library(
 	${PROJECT_NAME} 
 	MODULE
 	${SOURCE_FILES}
-    	"../shared/circular_buffer.h"
+	"../shared/terrain_base.h"
 	"../shared/utils.h"
 	"../shared/min_path.h"
 	"../shared/min_dictionary.h"

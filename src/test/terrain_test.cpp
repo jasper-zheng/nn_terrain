@@ -221,6 +221,15 @@ TEST(signal_vector_as_large_as_the_buffer) {
     CHECK(plays(t.play_vector(points), saved, points));
 }
 
+TEST(signal_vector_larger_than_the_buffer) {
+    terrain t;
+    t.vector_size = buffer_size * 4;
+    t.set("enable_terrain", true);
+    checkpoint saved(t.save("untrained"));
+    CHECK(plays(t.play_vector(points), saved, points));
+    CHECK(plays(t.play_vector(points), saved, points));
+}
+
 TEST(holds_its_place_while_disabled) {
     terrain t;
     t.set("enable_terrain", true);
