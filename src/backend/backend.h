@@ -48,8 +48,6 @@ struct FourierCPPNImpl : torch::nn::Module {
     {
         // Construct and register submodules.
         gauss = gauss_scale;
-        c_in_dim = in_dim;
-        c_out_dim = out_dim;
         
         if (gauss == 0.0f) {
             register_module("fc_in_linear", fc_in_linear);
@@ -85,8 +83,6 @@ struct FourierCPPNImpl : torch::nn::Module {
     }
     
     float gauss;
-    int c_in_dim, c_out_dim;
-    c10::DeviceType m_device;
     torch::nn::Linear fc_in_linear{nullptr}, fc_in_gau{nullptr}, fc2{nullptr}, fc3{nullptr}, fc4{nullptr}, fc_out{nullptr};
     torch::nn::PReLU prelu1{nullptr}, prelu2{nullptr}, prelu3{nullptr}, prelu4{nullptr};
     torch::Tensor two_pi{nullptr}, B_T{nullptr};
@@ -99,34 +95,15 @@ class Backend {
 public:
   torch::jit::script::Module m_model;
   int m_loaded;
-  std::string m_path;
   std::mutex m_model_mutex;
   std::vector<std::string> m_available_methods;
   c10::DeviceType m_device;
-  bool m_use_gpu;
-    
     
   Backend();
-  void perform(std::vector<float *> in_buffer, std::vector<float *> out_buffer,
-               int n_vec, std::string method, int n_batches);
-//    void freeze(std::vector<float *> in_buffer, std::vector<float *> out_buffer,
-//                 int n_vec, std::string method, int n_batches);
-  bool has_method(std::string method_name);
-  bool has_settable_attribute(std::string attribute);
   std::vector<std::string> get_available_methods();
-  std::vector<std::string> get_available_attributes();
-  std::vector<std::string> get_settable_attributes();
-  std::vector<c10::IValue> get_attribute(std::string attribute_name);
-  std::string get_attribute_as_string(std::string attribute_name);
-  void set_attribute(std::string attribute_name,
-                     std::vector<std::string> attribute_args);
-
   std::vector<int> get_method_params(std::string method);
-  int get_higher_ratio();
   int load(std::string path);
-  int reload();
   bool is_loaded();
-  torch::jit::script::Module get_model() { return m_model; }
   void use_gpu(bool value);
 };
 
@@ -136,7 +113,6 @@ public:
     int m_loaded;
     std::mutex m_model_mutex;
     c10::DeviceType m_device;
-    bool m_use_gpu;
     bool optimizer_init = false;
     std::unique_ptr<torch::optim::Adam> optimizer;
     at::Tensor sample_tensor;

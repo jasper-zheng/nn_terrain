@@ -1,31 +1,22 @@
 #include "../../../backend/backend.h"
 #include "c74_min.h"
 
-#include <stdio.h>
-#include <iostream>
-
-#include <chrono>
-#include <semaphore>
+#include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
-#include "../shared/min_path.h"
 #include "../shared/min_dictionary.h"
-
-#include "../shared/utils.h"
 
 #include <math.h>
 
-#ifndef VERSION
-#define VERSION "UNDEFINED"
-#endif
-
-#define None at::indexing::None
-#define Slice torch::indexing::Slice
-
 using namespace c74::min;
 using namespace c74::min::ui;
+
+struct pooled_buffer {
+    std::string name;
+    std::unique_ptr<buffer_reference> reference;
+    size_t frames; // length when it was added
+};
 
 class nn_terrain : public object<nn_terrain>{
     
@@ -38,28 +29,24 @@ public:
     
     outlet<>    log_output          { this, "(dictionary) List of buffers in the pool", "dictionary"};
     outlet<>    latent_len_output   { this, "(list) Number of latents along each trajectory", "list"};
-//    outlet<>    latent_len_all_output   { this, "(int) Total number of latents along all trajectories", "int"};
 
     outlet<>    dataset_output      { this, "(dictionary) Latent vectors encoded from buffers, to be sent to nn.terrain", "dictionary"};
 
     nn_terrain(const atoms &args = {});
     ~nn_terrain();
     
-    std::vector<std::unique_ptr<buffer_reference>> buffers;
+    std::vector<pooled_buffer> buffers;
     
     std::unique_ptr<Backend> m_model;
     
-    bool m_is_backend_init = false;
-    std::string d_method{"decode"};
     std::string e_method{"encode"};
     
-    c74::min::path m_path;
-    int m_in_dim{1}, m_in_ratio{1}, m_out_dim{8}, m_out_ratio{2048}, m_higher_ratio{2048};
+    int m_in_dim{1}, m_in_ratio{1}, m_out_dim{8}, m_out_ratio{2048};
 
-    int load_encoder(string path_str);
+    // Switches to the encoder at path_str. Throws and keeps the current encoder if it can't be loaded.
+    void load_encoder(string path_str);
     
     argument<symbol> path_arg{this, "model_path", "Path to the pretrained model (encoder).", true};
-//    argument<int> latent_dim_arg {this, "latent_dim", "(Optional) Dimensionality of the autoencoder's latent space."};
     
     
   // ENABLE / DISABLE ATTRIBUTE
@@ -67,7 +54,7 @@ public:
         description{"Enable / disable gpu usage when available"},
         setter{
             [this](const c74::min::atoms &args, const int inlet) -> c74::min::atoms {
-                if (m_is_backend_init)
+                if (m_model && m_model->is_loaded())
                     m_model->use_gpu(bool(args[0]));
                 // TODO: t_model->use_gpu(bool(args[0]));
                 return args;
@@ -92,8 +79,6 @@ public:
     };
 
 
-    int latent_dim = 8;
-    
     attribute<int,threadsafe::undefined,limit::clamp> batch_size{ this, "encoder_batch_size", 16, description{"batch size used when encoding audio buffers"}, range{{8, 256}} };
     
   // BOOT STAMP
@@ -107,80 +92,81 @@ public:
     min_dict training_data = {symbol(true)};
     min_dict buffer_dict = {symbol(true)};
     min_dict latent_dict = {symbol(true)};
-    atoms latent_lengths;
-    numbers dataset_counts = {0,0,0};
-    
-    int latent_lengths_all = 0;
-    int buffer_count = 0;
+
+    // Number of latents needed to cover `frames` samples of audio.
+    int latent_count(size_t frames) {
+        return static_cast<int>((frames + m_out_ratio - 1) / m_out_ratio);
+    }
+
+    // A buffer that doesn't exist yet has 0 frames.
+    pooled_buffer reference_buffer(const std::string& name) {
+        auto reference = std::make_unique<buffer_reference>(this);
+        reference->set(name);
+        buffer_lock<false> b {*reference};
+        size_t frames = b.valid() ? b.frame_count() : 0;
+        return {name, std::move(reference), frames};
+    }
+
+    std::optional<pooled_buffer> open_buffer(const std::string& name) {
+        auto buffer = reference_buffer(name);
+        if (!buffer_lock<false>{*buffer.reference}.valid()){
+            cerr << "buffer " << name << " is not valid" << endl;
+            return {};
+        }
+        return buffer;
+    }
+
+    void update_buffer_dict() {
+        buffer_dict.clear();
+        for (int i = 0; i < buffers.size(); i++){
+            buffer_dict[i] = buffers[i].name;
+        }
+        buffer_dict.touch();
+    }
+
+    void send_latent_lengths() {
+        atoms lengths;
+        for (const auto& buffer : buffers){
+            lengths.push_back(latent_count(buffer.frames));
+        }
+        latent_len_output.send(lengths);
+    }
+
     message<> m_append_bufferlist {this, "append", "Add a buffer to the buffer pool",
         MIN_FUNCTION {
             if (args.size() != 1){
                 cerr << "args size " << args.size() << " error, args size should be 1" << endl;
                 return {};
             }
-            atom buffer_name = std::string(args[0]);
-            buffers.push_back(std::make_unique<buffer_reference>(this));
-            buffers[buffer_count]->set(buffer_name);
-            
-            buffer_lock<false> b {*buffers[buffer_count]};
-            
-            if (!b.valid()){
-                cerr << "buffer is not valid" << endl;
-                buffers.pop_back();
+            auto buffer = open_buffer(args[0]);
+            if (!buffer){
                 return {};
             }
-            
-            buffer_dict[buffer_count] = std::string(args[0]);
-            buffer_dict.touch();
-            
-            int latents_count = static_cast<int>(std::ceil(b.frame_count() / static_cast<float>(m_out_ratio)));
-            latent_lengths.push_back(latents_count);
-            latent_lengths_all += latents_count;
-            
-            buffer_count++;
+            buffers.push_back(std::move(*buffer));
+            update_buffer_dict();
             log_output.send("dictionary", buffer_dict.name());
-            latent_len_output.send(latent_lengths);
+            send_latent_lengths();
             return {};
         }
     };
     
     message<> m_set_bufferlist {this, "anything", "Use a list of buffer names to set buffers in the buffer pool (it will overwrite previous buffers)",
         MIN_FUNCTION {
-            buffer_dict.clear();
-            buffer_dict.touch();
-            buffer_count = 0;
-            
-            buffers.erase(std::remove_if(buffers.begin(), buffers.end(), [](auto const& pi){ return *pi % 2 == 0; }), buffers.end());
-            buffers.clear();
-            
-            latent_lengths_all = 0;
-            latent_lengths.clear();
-            
-            for (int i = 0; i < args.size(); i++){
-                atom buffer_name = std::string(args[i]);
-                
-                buffers.push_back(std::make_unique<buffer_reference>(this));
-                buffers[buffer_count]->set(buffer_name);
-                
-                buffer_lock<false> b {*buffers[buffer_count]};
-                
-                if (!b.valid()){
-                    cerr << "buffer " << buffer_name << " is not valid" << endl;
-                    buffers.pop_back();
-                    continue;
+            std::vector<pooled_buffer> named;
+            for (const auto& name : args){
+                if (auto buffer = open_buffer(name)){
+                    named.push_back(std::move(*buffer));
                 }
-                
-                buffer_dict[buffer_count] = std::string(args[i]);
-                
-                int latents_count = static_cast<int>(std::ceil(b.frame_count() / static_cast<float>(m_out_ratio)));
-                latent_lengths.push_back(latents_count);
-                latent_lengths_all += latents_count;
-                
-                buffer_count++;
             }
-            buffer_dict.touch();
+            // A mistyped message arrives here too, and must not empty the pool.
+            if (named.empty()){
+                cerr << "no buffers found, the buffer pool is unchanged" << endl;
+                return {};
+            }
+            buffers = std::move(named);
+            update_buffer_dict();
             log_output.send("dictionary", buffer_dict.name());
-            latent_len_output.send(latent_lengths);
+            send_latent_lengths();
             return {};
         }
     };
@@ -201,24 +187,15 @@ public:
                 if (key_str == "coordinates"){
                     cout << "please send coordinates directly to nn.terrain" << endl;
                 } else if (key_str == "buffers"){
-                    buffer_dict.clear();
-                    buffer_dict.copyunique(d_data_dict);
-                    latent_lengths.clear();
-                    latent_lengths_all = 0;
-                    buffers.erase(std::remove_if(buffers.begin(), buffers.end(), [](auto const& pi){ return *pi % 2 == 0; }), buffers.end());
+                    min_dict names = {};
+                    names.copyunique(d_data_dict);
                     buffers.clear();
-                    
-                    int numkeys_b = static_cast<int>(c74::max::dictionary_getentrycount(buffer_dict.m_instance));
-                    for (int i = 1; i <= numkeys_b; i++){
-                        buffers.push_back(std::make_unique<buffer_reference>(this));
-                        atom buffer_name = buffer_dict[i];
-                        buffers[i-1]->set(buffer_name);
-                        
-                        buffer_lock<false> b {*buffers[i-1]};
-                        int latents_count = static_cast<int>(std::ceil(b.frame_count()/static_cast<float>(m_out_ratio)));
-                        latent_lengths.push_back(latents_count);
-                        latent_lengths_all += latents_count;
+                    int name_count = static_cast<int>(c74::max::dictionary_getentrycount(names.m_instance));
+                    for (int n = 1; n <= name_count; n++){
+                        // may be sent before the buffers have loaded, so encode checks them
+                        buffers.push_back(reference_buffer(atom(names[n])));
                     }
+                    update_buffer_dict();
                 } else {
                     cerr << "unknown key: " << key_str << endl;
                 }
@@ -226,7 +203,7 @@ public:
             if (keys){
                 c74::max::dictionary_freekeys(d.m_instance, numkeys, keys);
             }
-            latent_len_output.send(latent_lengths);
+            send_latent_lengths();
             return {};
         }
     };
@@ -248,7 +225,7 @@ public:
             try{
                 // TODO: need a better way to convert buffers to tensors
                 for (int i(0); i < buffers.size(); i++) {
-                    buffer_lock<false> b {*buffers[i]};
+                    buffer_lock<false> b {*buffers[i].reference};
                     if (!b.valid()){
                         cerr << "buffer " << i << " is not valid" << endl;
                         continue;
@@ -272,11 +249,10 @@ public:
                     at::Tensor buffer_tensor = torch::from_blob(buffer_data.data(), {1, m_in_dim, static_cast<long long>(b.frame_count())}, torch::kFloat);
                     buffer_tensor = buffer_tensor.clone();
                     
-                    // if buffer size is not divisible by m_out_ratio (2048), pad with zeros at the end
-                    int zeros = m_out_ratio - b.frame_count() % m_out_ratio;
-                    latent_lens.push_back(
-                        std::ceil(static_cast<float>(b.frame_count()) / static_cast<float>(m_out_ratio))
-                    );
+                    // pad with zeros up to a whole number of latents
+                    int latents = latent_count(b.frame_count());
+                    int64_t zeros = static_cast<int64_t>(latents) * m_out_ratio - b.frame_count();
+                    latent_lens.push_back(latents);
                     at::Tensor zero_fill = torch::zeros({1,m_in_dim,zeros});
                     buffer_tensor = torch::cat({buffer_tensor, zero_fill}, 2);
                     tensor_in.push_back(buffer_tensor);
@@ -292,47 +268,22 @@ public:
             }
             auto cat_tensor_in = torch::cat(tensor_in, 2); // -> [1, 2, num_samples]
             
-            // batching, in case the buffers are too long:
-            at::Tensor cat_tensor_in_trim, cat_tensor_in_left;
-            try{
-                int chunk_size = m_out_ratio*batch_size;
-                float leftover = cat_tensor_in.size(2) % (chunk_size);
-                float trim = cat_tensor_in.size(2) - leftover;
-                cat_tensor_in_trim = cat_tensor_in.index({Slice(None), Slice(None), Slice(None, trim) });
-                cat_tensor_in_trim = cat_tensor_in_trim.squeeze(0).unfold(1, chunk_size, chunk_size).permute({1,0,2}); // -> [num_chunks, m_in_dim, chunk_size]
-                
-//                cat_tensor_in_trim = cat_tensor_in_trim.reshape({-1, m_in_dim, (m_out_ratio*batch_size)});
-                cat_tensor_in_left = cat_tensor_in.index({Slice(None), Slice(None), Slice(trim, None)});
-            } catch (const std::exception &e) {
-                cerr << e.what() << endl;
-                return {};
-            }
-            
-//            cout << cat_tensor_in_trim.sizes() << endl;
-//            cout << cat_tensor_in_left.sizes() << endl;
-//            return {};
             std::vector<at::Tensor> tensor_out_trim;
             at::Tensor cat_tensor_out;
-//            return {};
             std::unique_lock<std::mutex> model_lock(m_model->m_model_mutex);
-//            torch::NoGradGuard no_grad;
             try {
                 torch::NoGradGuard no_grad;
-                for (int i(0); i < cat_tensor_in_trim.size(0); i++){
-                    at::Tensor input_tensor = cat_tensor_in_trim.index({i}).unsqueeze(0).to(m_model->m_device);
+                // encode in chunks, in case the buffers are too long
+                const int64_t total = cat_tensor_in.size(2);
+                const int64_t chunk_size = static_cast<int64_t>(m_out_ratio) * batch_size;
+                for (int64_t start = 0; start < total; start += chunk_size){
+                    at::Tensor input_tensor = cat_tensor_in.slice(2, start, std::min(start + chunk_size, total)).to(m_model->m_device);
                     std::vector<torch::jit::IValue> inputs = {input_tensor};
                     
                     at::Tensor tensor_out = m_model->m_model.get_method(e_method)(inputs).toTensor();
                     
                     tensor_out = tensor_out.index({0}).permute({1,0}).to(torch::kCPU);
                     tensor_out_trim.push_back(tensor_out);
-                }
-                if (cat_tensor_in_left.size(2) != 0){
-                    cat_tensor_in_left = cat_tensor_in_left.to(m_model->m_device);
-                    std::vector<torch::jit::IValue> inputs_left = {cat_tensor_in_left};
-                    at::Tensor tensor_out_left = m_model->m_model.get_method(e_method)(inputs_left).toTensor();
-                    tensor_out_left = tensor_out_left.index({0}).permute({1,0}).to(torch::kCPU);
-                    tensor_out_trim.push_back(tensor_out_left);
                 }
                 cat_tensor_out = torch::cat(tensor_out_trim, 0);
                 
@@ -380,15 +331,8 @@ public:
 
     message<> clear_buffers {this, "clear", "Clear recorded latents",
         MIN_FUNCTION {
-            buffer_dict.clear();
-            buffer_dict.touch();
-            buffer_count = 0;
-            
-            buffers.erase(std::remove_if(buffers.begin(), buffers.end(), [](auto const& pi){ return *pi % 2 == 0; }), buffers.end());
             buffers.clear();
-            
-            latent_lengths_all = 0;
-            latent_lengths.clear();
+            update_buffer_dict();
             
             log_output.send("dictionary", buffer_dict.name());
             return {};
@@ -402,88 +346,51 @@ public:
                 cerr << "wrong number of argments" << endl;
                 return {};
             }
-            if (args.size() == 1) {
-                if (args[0].a_type == 3){
-                    
-                    try {
-                        m_model.reset();
-                        m_model = std::make_unique<Backend>();
-                    } catch (...) {
-                        }
-                    auto model_path = std::string(args[0]);
-                    if (model_path.substr(model_path.length() - 3) != ".ts")
-                      model_path = model_path + ".ts";
-                    m_path = path(model_path);
-                    try {
-                        if (m_model->load(std::string(m_path))) {
-                            cerr << "error during loading" << endl;
-                            error();
-                            return {};
-                        }
-                    }
-                        catch (...) {
-                        }
-                    
-                    try {
-                        m_model->use_gpu(gpu);
-                        m_higher_ratio = m_model->get_higher_ratio();
-                    } catch (...) {
-                        
-                    }
-                    
-                } else {
-                    cerr << "argument should be a path" << endl;
-                    return {};
-                }
+            if (args[0].a_type != 3){
+                cerr << "argument should be a path" << endl;
+                return {};
             }
-            cout << "nn setup finished" << endl;
+            try {
+                load_encoder(args[0]);
+                cout << "nn setup finished" << endl;
+            } catch (const std::exception &e) {
+                cerr << "error during loading, keeping the current encoder: " << e.what() << endl;
+            }
             return {};
         }
     };
 };
 
 
-int nn_terrain::load_encoder(string path_str){
+void nn_terrain::load_encoder(string path_str){
     
-    if (path_str.length()>3){
-        if (path_str.substr(path_str.length() - 3) != ".ts"){
-            path_str = path_str + ".ts";
-        }
+    if (!path_str.ends_with(".ts")){
+        path_str = path_str + ".ts";
     }
-    m_path = path(path_str);
-    
-    if (m_model->load(std::string(m_path))) {
-        cerr << "error during loading" << endl;
-        error();
-        return 0;
+    auto model = std::make_unique<Backend>();
+    if (model->load(std::string(path(path_str)))) {
+        error("could not load " + path_str);
     }
-    m_model->use_gpu(gpu);
-    
-
-    m_higher_ratio = m_model->get_higher_ratio();
 
     // GET MODEL'S METHOD PARAMETERS
-    auto params = m_model->get_method_params(e_method);
-
-
+    auto params = model->get_method_params(e_method);
     if (!params.size()) {
-      error("method " + e_method + " not found !");
+        error("method " + e_method + " not found !");
     }
+    model->use_gpu(gpu);
 
+    m_model = std::move(model);
     m_in_dim = params[0];
     m_in_ratio = params[1];
     m_out_dim = params[2];
     m_out_ratio = params[3];
     cout << "m_in_dim: " << m_in_dim << "\n m_in_ratio: " << m_in_ratio << "\n m_out_dim: " << m_out_dim << "\n m_out_ratio: " << m_out_ratio << endl;
-    
-    return m_out_dim;
 }
     
 
 nn_terrain::nn_terrain(const atoms &args){
           
   m_model = std::make_unique<Backend>();
-  m_is_backend_init = true;
 
     training_data["latents"] = latent_dict;
   // CHECK ARGUMENTS
@@ -491,7 +398,7 @@ nn_terrain::nn_terrain(const atoms &args){
     return;
   } else if (args.size() == 1) { // ONE ARGUMENT (symbols) ARE GIVEN
       if (args[0].a_type == 3){
-          latent_dim = load_encoder(std::string(args[0]));
+          load_encoder(args[0]);
       } else {
             cerr << "error: if one argument is given, it should be symbol" << endl;
         }

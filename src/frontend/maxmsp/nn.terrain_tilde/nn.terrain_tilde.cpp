@@ -4,8 +4,6 @@
 #include "c74_min.h"
 
 #include <stdio.h>
-#include <iostream>
-#include <format>
 
 #include <algorithm>
 #include <chrono>
@@ -21,15 +19,6 @@
 
 #include <math.h>
 
-#ifndef VERSION
-#define VERSION "UNDEFINED"
-#endif
-
-#define CPU torch::kCPU
-#define CUDA torch::kCUDA
-#define MPS torch::kMPS
-
-#define None at::indexing::None
 #define Slice torch::indexing::Slice
 
 using namespace c74::min;
@@ -88,16 +77,12 @@ public:
     nn_terrain(const atoms &args = {});
     ~nn_terrain();
     
-    std::vector<std::unique_ptr<buffer_reference>> buffers;
-    
-    
     // BACKEND
     std::unique_ptr<FCPPN> cppn_model;
     
     bool cppn_init = false;
-    c74::min::path t_path;
     
-    int m_in_dim{2}, m_in_ratio{2048}, m_out_dim{8}, m_out_ratio{1}, m_cmax{128}, m_mapping_size{256};
+    int m_in_dim{2}, m_out_dim{8}, m_cmax{128}, m_mapping_size{256};
     float m_gauss_scale{0.1};
     
     
@@ -110,7 +95,7 @@ public:
     std::vector<float*> m_latent_out_ptrs;                      // preallocated pointers into m_latent_out
 
     // AUDIO PERFORM
-    bool m_use_thread{true}, m_should_stop_perform_thread{false};
+    bool m_should_stop_perform_thread{false};
     std::unique_ptr<std::thread> m_train_thread{nullptr}, m_compute_thread{nullptr};
     std::binary_semaphore m_should_train_lock{0}, m_should_plot_lock{0};
     std::binary_semaphore m_finish_train_lock{1}, m_finish_plot_lock{1};
@@ -121,28 +106,17 @@ public:
     void operator()(audio_bundle input, audio_bundle output);
     void perform(audio_bundle input, audio_bundle output);
     void cppn_infer(float *, std::vector<float *>);
-//    atoms freeze_terrain(int width_x, int height_y, string terrain_name, int stride);
     
     static void model_train_loop(nn_terrain *nn_instance);
     static void model_plot_loop(nn_terrain *nn_instance);
     
-//    at::Tensor sample_tensor;
     min_dict sampled_dict{symbol(true)};
     min_dict terrain_dict{symbol(true)};
-    string sampled_str;
-    float x_lo_prev{0.0}, x_hi_prev{0.0}, y_lo_prev{0.0}, y_hi_prev{0.0}, stride_prev{0.0};
+    float x_lo_prev{0.0}, x_hi_prev{0.0}, y_lo_prev{0.0}, y_hi_prev{0.0};
     int x_res_prev{0}, y_res_prev{0}, plot_resolution_prev{0}, c_prev{0};
     void sample_interval(float x_lo, float x_hi, int x_res,
                          float y_lo, float y_hi, int y_res, int c);
     void create_sample_tensor();
-    
-    float twoPi = 4 * acos(0.0);
-    
-    int inputPhase{0};
-    int lastIdx{0};
-    
-    bool time_to_refresh = false;
-    
     
     argument<int> control_dim_arg {this, "control_dim", "Dimensionality of the input space.", true};
     argument<int> latent_dim_arg {this, "latent_dim", "Dimensionality of the autoencoder's latent space.", true};
@@ -162,7 +136,6 @@ public:
                 } else {
                     return {false};
                 }
-                return args;
             }
         }
     };
@@ -192,7 +165,6 @@ public:
     
     attribute<number,threadsafe::undefined,limit::clamp> lr{ this, "training_lr", 0.001, title{"Training Learning Rate"}, description{"learning rate when training the nn"}, range{{0.0001, 0.1}}, category{"Training"}};
     attribute<int,threadsafe::undefined,limit::clamp> batch_size{ this, "training_batchsize", 32, title{"Training Batch Size"}, description{"batch size when training the nn"}, range{{4, 128}}, category{"Training"}};
-    attribute<int,threadsafe::undefined,limit::clamp> worker{ this, "training_worker", 2, title{"Training Workers"},  description{"number of worker in dataloader"}, range{{0, 4}}, category{"Training"}};
 
     attribute<int> epoch_per_cycle {this, "training_epoch", 10, title{"Training Epoch"}, description {"(int) train the model for this many epochs when one train message is received"}, category{"Training"}};
     
@@ -201,13 +173,6 @@ public:
             cout << "nn.terrain~ version: 1.5.6.2 Jul-2026 - torch version: " << TORCH_VERSION << endl;
             return {};
         }
-    };
-    
-    message<> dspsetup {this, "dspsetup",
-        MIN_FUNCTION {
-           m_one_over_samplerate = 1.0 / samplerate();
-           return {};
-       }
     };
     
     at::Tensor training_coords;
@@ -220,7 +185,6 @@ public:
     int latent_len = 0;
     
     bool dataset_updated = true;
-    bool dataloader_ready = false;
     
     message<> dictionary { this, "dictionary",
         "Use a dictionary to gather training data for the terrain (will replace what has been loaded before). ",
@@ -272,10 +236,6 @@ public:
     };
     
 
-//    std::unique_ptr<torch::data::StatelessDataLoader<torch::data::datasets::MapDataset<LatentDataset, torch::data::transforms::Stack<torch::data::Example<>>>, torch::data::samplers::RandomSampler>> data_loader;
-    
-//    std::unique_ptr<torch::optim::Adam> optimizer;
-    
     message<> model_summary {this, "model_summary", "Model summary",
         MIN_FUNCTION {
             min_dict net_args_dict {symbol(true)};
@@ -337,12 +297,7 @@ public:
                 if (cppn_init){
                     if (cppn_model->is_loaded()){
                         cppn_model->use_gpu(bool(args[0]));
-//                        optimizer = std::make_unique<torch::optim::Adam>(cppn_model->m_model->parameters(), static_cast<float>(lr));
                         cppn_model->init_optimizer(static_cast<float>(lr));
-                        
-//                        if (bool(args[0])){
-//                            cwarn << "Terrain is a very small neural network, it's performance on CPU can be better in some cases" << endl;
-//                        }
                     }
                 }
                 return args;
@@ -352,9 +307,6 @@ public:
     
     message<> new_cppn {this, "new", "Create a new terrain model.   <br /><br />Args:  <br />path (optional): path to a model checkpoint, if not given, a new model will be created;  <br />gaussian_scale: Gaussian scale of the neural network;  <br />network_channel: number of channels in the neural network's fully connected layers;  <br />feature_size: size of the random Fourier feature mapping.",
         MIN_FUNCTION {
-            //args:
-            // x_lo, x_hi, y_lo, y_hi, stride, latent_clamp_min, latent_clamp_max
-            // lo, hi, stride, latent_clamp_min, latent_clamp_max
             torch::serialize::InputArchive archive;
             
             if (args.size() != 3 && args.size() != 1) {
@@ -401,8 +353,6 @@ public:
             
             auto output_tensor = cppn_model->m_model->forward(test_inputs);
             
-//            optimizer.reset();
-//            optimizer = std::make_unique<torch::optim::Adam>(cppn_model->m_model->parameters(), static_cast<float>(lr));
             cppn_model->init_optimizer(static_cast<float>(lr));
             cout << "terrain setup finished" << endl;
             return {};
@@ -451,13 +401,6 @@ public:
                 m_outlets[m_outlets.size()-2]->send("dictionary", sampled_dict.name());
             }
             m_train_timer.delay(100);
-            return {};
-        }
-    };
-    
-    message<> train_cycle_thread {this, "train_test", "Train the terrain model with one batch",
-        MIN_FUNCTION {
-            m_should_train_lock.release();
             return {};
         }
     };
@@ -511,9 +454,6 @@ public:
         }
     };
     
-    
-private:
-    double m_one_over_samplerate    { 1.0 };
 };
 
 atoms nn_terrain::create_dataloader() {
@@ -557,7 +497,6 @@ atoms nn_terrain::create_dataloader() {
         
         point_count = seg_c_atoms_tp.size() > seg_l_atoms_tp.size() ? seg_l_atoms_tp.size() : seg_c_atoms_tp.size();
         
-        int coord_dim = static_cast<int>(c74::max::dictionary_getentrycount(c_seg_dict.m_instance));
         int latent_dim_here = static_cast<int>(c74::max::dictionary_getentrycount(l_seg_dict.m_instance));
         
         if (m_out_dim != latent_dim_here){
@@ -621,8 +560,7 @@ atoms nn_terrain::create_dataloader() {
     auto dataset = LatentDataset(training_coords, training_latents).map(torch::data::transforms::Stack<>());
     m_outlets[m_outlets.size()-1]->send("dataset_length", static_cast<float>(dataset.size().value()));
     cppn_model->data_loader = torch::data::make_data_loader(std::move(dataset),
-                                                            torch::data::DataLoaderOptions().batch_size(batch_size).workers(worker).drop_last(false));
-    dataloader_ready = true;
+                                                            torch::data::DataLoaderOptions().batch_size(batch_size).drop_last(false));
     dataset_updated = false;
     
     return {{
@@ -671,7 +609,7 @@ void nn_terrain::model_plot_loop(nn_terrain *nn_instance) {
                       
                       for (int j(0); j < 4; j++){
                           
-                          at::Tensor a_out = tensor_out.index({Slice(None), c+j}).to(torch::kCPU);
+                          at::Tensor a_out = tensor_out.index({Slice(), c+j}).to(torch::kCPU);
                           
                           auto ten_out_ptr = a_out.contiguous().data_ptr<float>();
                           atoms result(ten_out_ptr, ten_out_ptr + nn_instance->cppn_model->sample_tensor.size(1));
@@ -685,7 +623,7 @@ void nn_terrain::model_plot_loop(nn_terrain *nn_instance) {
                   for (int i(0); i < nn_instance->cppn_model->sample_tensor.size(0); i++){ // y
                       at::Tensor tensor_in = nn_instance->cppn_model->sample_tensor.index({i});
                       at::Tensor tensor_out = nn_instance->cppn_model->m_model->forward(tensor_in).to(torch::kFloat);
-                      tensor_out = tensor_out.index({Slice(None), c}).to(torch::kCPU);
+                      tensor_out = tensor_out.index({Slice(), c}).to(torch::kCPU);
                       auto ten_out_ptr = tensor_out.contiguous().data_ptr<float>();
                       atoms result(ten_out_ptr, ten_out_ptr + nn_instance->cppn_model->sample_tensor.size(1));
                       
@@ -766,7 +704,6 @@ void nn_terrain::create_sample_tensor(){
         return;
     }
     cppn_model->sample_tensor = torch::from_blob(tensor_in_data.data(), {canvas_height, canvas_width, 2}, torch::kFloat).clone().to(cppn_model->m_device);
-//    cout << "sampled tensor created: " << cppn_model->sample_tensor.sizes() << endl;
 }
 
 void nn_terrain::perform(audio_bundle input, audio_bundle output) {
@@ -794,7 +731,6 @@ void nn_terrain::perform(audio_bundle input, audio_bundle output) {
         auto out = output.samples(c);
         if (enable_cppn){
             m_out_buffer[c].get(out, vec_size);
-//            memcpy(out, m_latent_out[c].get(), vec_size * sizeof(float));
         }
     }
 }
@@ -981,8 +917,6 @@ nn_terrain::nn_terrain(const atoms &args){
     cppn_model->init_optimizer(static_cast<float>(lr));
     cppn_init = true;
 
-  m_use_thread = false;
-
   // CREATE INLETS, OUTLETS and BUFFERS
   m_in_point.assign(m_in_dim, 0.0f);
   for (int i(0); i < m_in_dim; i++) {
@@ -1007,7 +941,6 @@ nn_terrain::nn_terrain(const atoms &args){
     
 
     external_path = min_devkit_path();
-//    cout << "path " << external_path << endl;
     
     create_sample_tensor();
     
@@ -1024,7 +957,6 @@ nn_terrain::nn_terrain(const atoms &args){
     
     m_train_timer.delay(200);
     
-//    cout << "terrain setup finished" << endl;
 }
 
 nn_terrain::~nn_terrain() {
