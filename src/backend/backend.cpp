@@ -9,10 +9,6 @@
 #define CUDA torch::kCUDA
 #define MPS torch::kMPS
 
-FCPPN::FCPPN() : m_device(CPU) {
-    at::init_num_threads();
-  }
-
 Backend::Backend() : m_loaded(0), m_device(CPU) {
   at::init_num_threads();
 }
@@ -101,112 +97,15 @@ void Backend::use_gpu(bool value) {
   m_model.to(m_device);
 }
 
-// Swaps in another network, keeping the device and the dataset.
-void FCPPN::set_model(FourierCPPN model) {
-    std::unique_lock<std::mutex> model_lock(m_model_mutex);
-    model->to(m_device);
-    m_model = model;
-    reset_optimizer();
-}
+void save_checkpoint(const FourierCPPNImpl &network, const std::string &path) {
+    torch::serialize::OutputArchive archive;
+    network.save(archive);
 
-void FCPPN::set_dataset(torch::Tensor coords, torch::Tensor latents) {
-    std::unique_lock<std::mutex> model_lock(m_model_mutex);
-    m_coords = coords;
-    m_latents = latents;
-}
+    archive.write("m_in_dim", torch::tensor(network.shape.in_dim));
+    archive.write("m_out_dim", torch::tensor(network.shape.out_dim));
+    archive.write("m_cmax", torch::tensor(network.shape.c_max));
+    archive.write("m_gauss_scale", torch::tensor(network.shape.gauss_scale));
+    archive.write("m_mapping_size", torch::tensor(network.shape.mapping_size));
 
-void FCPPN::use_gpu(bool value) {
-    std::unique_lock<std::mutex> model_lock(m_model_mutex);
-    if (value) {
-        if (torch::hasCUDA()) {
-          std::cout << "sending model to cuda" << std::endl;
-          m_device = CUDA;
-        } else if (torch::hasMPS()) {
-          std::cout << "sending model to mps" << std::endl;
-          m_device = MPS;
-        } else {
-          std::cout << "sending model to cpu" << std::endl;
-          m_device = CPU;
-        }
-    } else {
-        m_device = CPU;
-    }
-    m_model->to(m_device);
-    reset_optimizer(); // its state is still on the old device
-}
-
-// train_for() sets the learning rate.
-void FCPPN::reset_optimizer() {
-    m_optimizer = std::make_unique<torch::optim::Adam>(m_model->parameters());
-}
-
-void FCPPN::save(const std::string &path, const terrain_shape &shape) {
-    std::unique_lock<std::mutex> model_lock(m_model_mutex);
-    m_model->to(CPU);
-    try {
-        torch::serialize::OutputArchive archive;
-        m_model->save(archive);
-
-        archive.write("m_in_dim", torch::tensor(shape.in_dim));
-        archive.write("m_out_dim", torch::tensor(shape.out_dim));
-        archive.write("m_cmax", torch::tensor(shape.c_max));
-        archive.write("m_gauss_scale", torch::tensor(shape.gauss_scale));
-        archive.write("m_mapping_size", torch::tensor(shape.mapping_size));
-
-        archive.save_to(path);
-    } catch (...) {
-        m_model->to(m_device);
-        throw;
-    }
-    m_model->to(m_device);
-}
-
-// Trains for a number of epochs and returns the mean loss. Ends early if the network is swapped for another.
-float FCPPN::train_for(int epochs, int batch_size, double lr) {
-    std::unique_lock<std::mutex> data_lock(m_model_mutex);
-    auto dataset = LatentDataset(m_coords, m_latents).map(torch::data::transforms::Stack<>());
-    data_lock.unlock();
-    auto data_loader = torch::data::make_data_loader(std::move(dataset), torch::data::DataLoaderOptions().batch_size(batch_size));
-
-    FourierCPPN model{nullptr}; // the one this call trains
-    size_t batch_count = 0;
-    float loss_log = 0.0;
-    for (int i(0); i < epochs; i++){
-        for (auto& batch : *data_loader) {
-            // Lock per batch (not per cycle) so the audio thread's try_lock in
-            // terrain_base::infer keeps succeeding and the live latent updates during
-            // training. PReLU/Linear-only net => train()/eval() forward are
-            // identical, so an interleaved audio read between batches is safe.
-            torch::Tensor loss;
-            {
-                std::unique_lock<std::mutex> model_lock(m_model_mutex);
-                if (batch_count == 0) {
-                    model = m_model;
-                } else if (model.ptr() != m_model.ptr()) {
-                    return loss_log / batch_count;
-                }
-                m_model->train();
-                m_optimizer->param_groups()[0].options().set_lr(lr);
-                m_optimizer->zero_grad();
-                torch::Tensor batch_data = batch.data.to(m_device);
-                torch::Tensor prediction = m_model->forward(batch_data);
-
-                torch::Tensor batch_target = batch.target.to(m_device);
-
-                loss = torch::mse_loss(prediction, batch_target);
-                loss.backward();
-
-                m_optimizer->step();
-                m_model->eval();
-            }
-            // sync the scalar loss outside the lock to avoid stalling inference
-            loss_log += loss.to(torch::kCPU).item<float>();
-            batch_count++;
-        }
-    }
-    if (batch_count == 0){
-        throw std::runtime_error("no batches were found for training");
-    }
-    loss_log /= batch_count;
-    return loss_log;
+    archive.save_to(path);
 }

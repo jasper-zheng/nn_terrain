@@ -20,20 +20,19 @@ public:
         }
     }
 
-    int in_channel(int voice, int dimension) const override { return first_channel(dimension) + voice; }
-    int out_channel(int voice, int dimension) const override { return dimension * m_voices + voice; }
+    int in_channel(const channel_layout &layout, int voice, int dimension) const override { return layout.first_channel(dimension) + voice; }
+    int out_channel(const channel_layout &layout, int voice, int dimension) const override { return dimension * layout.voices + voice; }
 
-    long outlet_channels(long outlet) override { return outlet < m_out_dim ? m_voices : 1; }
+    long outlet_channels(long outlet) override { return outlet < m_out_dim ? m_layout.latest()->voices : 1; }
 
     bool inlet_channels_changed(long inlet, long channels) override {
-        if (inlet < 0 || inlet >= (long)m_inlet_channels.size() || m_inlet_channels[inlet] == channels) {
+        channel_layout layout = *m_layout.latest();
+        if (inlet < 0 || inlet >= (long)layout.inlet_channels.size() || layout.inlet_channels[inlet] == channels) {
             return false;
         }
-        m_inlet_channels[inlet] = channels;
-        const int voices = *std::min_element(m_inlet_channels.begin(), m_inlet_channels.end());
-        if (voices != m_voices) {
-            set_voices(voices);
-        }
+        layout.inlet_channels[inlet] = channels;
+        layout.voices = *std::min_element(layout.inlet_channels.begin(), layout.inlet_channels.end());
+        m_layout.publish(std::make_shared<channel_layout>(layout));
         return true;
     }
 };

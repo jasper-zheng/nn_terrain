@@ -10,6 +10,8 @@ public:
     argument<int> voices_arg {this, "voices", "Number of voices (batches). Must be the FIRST argument.", true};
     terrain_arguments m_argument_docs{this};
 
+    int m_voices{1};
+
     mcs_nn_terrain(const atoms &args = {}) {
         if (args.empty()) {
             return;
@@ -23,7 +25,7 @@ public:
             cerr << "voices should be a positive integer <= 32" << endl;
             return;
         }
-        setup(atoms(args.begin() + 1, args.end()));
+        setup(atoms(args.begin() + 1, args.end()), m_voices);
     }
 
     void create_signal_ports() override {
@@ -36,18 +38,20 @@ public:
     }
 
     // An inlet can have too few channels. An unconnected one has a single silent channel.
-    int in_channel(int voice, int dimension) const override {
-        return dimension < m_inlet_channels[voice] ? first_channel(voice) + dimension : -1;
+    int in_channel(const channel_layout &layout, int voice, int dimension) const override {
+        return dimension < layout.inlet_channels[voice] ? layout.first_channel(voice) + dimension : -1;
     }
-    int out_channel(int voice, int dimension) const override { return voice * m_out_dim + dimension; }
+    int out_channel(const channel_layout &, int voice, int dimension) const override { return voice * m_out_dim + dimension; }
 
     long outlet_channels(long outlet) override { return outlet < m_voices ? m_out_dim : 1; }
 
     bool inlet_channels_changed(long inlet, long channels) override {
-        if (inlet < 0 || inlet >= (long)m_inlet_channels.size()) {
+        channel_layout layout = *m_layout.latest();
+        if (inlet < 0 || inlet >= (long)layout.inlet_channels.size()) {
             return false;
         }
-        m_inlet_channels[inlet] = channels;
+        layout.inlet_channels[inlet] = channels;
+        m_layout.publish(std::make_shared<channel_layout>(layout));
         if (channels != m_in_dim) {
             cerr << "invalid channel number for input " << inlet << "; should be " << m_in_dim << endl;
         }

@@ -102,7 +102,7 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 )
 endif()
 
-# This external uses C++20 features (e.g. std::binary_semaphore). min-posttarget
+# This external uses C++20 features (e.g. std::string::ends_with). min-posttarget
 # pins CXX_STANDARD to 17, so override it here for every platform (previously this
 # was MSVC-only, which broke macOS builds on newer toolchains).
 set_property(TARGET ${PROJECT_NAME} PROPERTY CXX_STANDARD 20)

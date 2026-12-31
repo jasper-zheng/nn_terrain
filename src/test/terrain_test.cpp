@@ -35,6 +35,8 @@ int out_channel(int, int dimension) { return dimension; }
 
 const std::vector<point> points = {{0.3f, -0.7f}, {-0.2f, 0.5f}, {0.9f, 0.1f}};
 
+static atom make_dataset(int latent_dim = out_dim, int control_dim = in_dim);
+
 struct terrain : hosted<TERRAIN_CLASS> {
     int vector_size = 16;
 
@@ -106,18 +108,28 @@ struct terrain : hosted<TERRAIN_CLASS> {
 
     // Trains with one "train" message and waits for its loss.
     float train() {
-        const int before = object().total_epochs;
+        const int before = object().m_total_epochs;
         send("train");
-        return finish_training(before);
-    }
-    float finish_training(int epochs_before) {
-        const int epochs = object().epoch_per_cycle;
-        const bool finished = fake::wait_until([&] {
-            auto epoch = last_log("epoch");
-            return !epoch.empty() && int(epoch[0]) == epochs_before + epochs;
-        });
-        CHECK(finished);
+        wait_for_epoch(before + int(object().epoch_per_cycle));
         return last_log("loss")[0];
+    }
+    void wait_for_epoch(int epoch) {
+        const bool reached = fake::wait_until([&] {
+            auto last = last_log("epoch");
+            return !last.empty() && int(last[0]) == epoch;
+        });
+        CHECK(reached);
+    }
+
+    // Starts a "train" message that goes on until the test ends it, and waits until it changed what plays.
+    void train_without_end() {
+        set("enable_terrain", true);
+        send("dictionary", {make_dataset()});
+        set("training_epoch", 100000000);
+        const auto before = play(points);
+        send("train");
+        const bool started = fake::wait_until([&] { return play(points) != before; });
+        CHECK(started);
     }
 };
 
@@ -134,7 +146,7 @@ struct checkpoint {
             archive.read(key, value);
             settings[key] = value.item<float>();
         }
-        network = FourierCPPN(settings["m_in_dim"], settings["m_out_dim"], settings["m_cmax"], settings["m_gauss_scale"], settings["m_mapping_size"]);
+        network = FourierCPPN(terrain_shape{int(settings["m_in_dim"]), int(settings["m_out_dim"]), int(settings["m_cmax"]), settings["m_gauss_scale"], int(settings["m_mapping_size"])});
         network->load(archive);
     }
 
@@ -183,7 +195,7 @@ static std::vector<point> circle(int trajectory) {
     return result;
 }
 
-static atom make_dataset(int latent_dim = out_dim, int control_dim = in_dim) {
+static atom make_dataset(int latent_dim, int control_dim) {
     auto *dataset = new min_dict, *coordinates = new min_dict, *latents = new min_dict;
     for (int trajectory = 0; trajectory < 2; trajectory++) {
         auto *c = new min_dict, *l = new min_dict;
@@ -296,6 +308,44 @@ TEST(multichannel_negotiation) {
     }
 #else
     CHECK(!t.has_max_method("multichanneloutputs") && !t.has_max_method("inputchanged"));
+#endif
+}
+
+// Max tells the main thread about new cables while the audio thread may still play the old signal chain.
+TEST(cables_change_while_playing) {
+    terrain t;
+    if (!t.has_max_method("inputchanged")) {
+        SKIP("not a multichannel object");
+    }
+    const int inlets = t.object().m_inlets.size(), usual_channels = voices * in_dim / inlets;
+    t.set("enable_terrain", true);
+    checkpoint saved(t.save("untrained"));
+    std::atomic<bool> stop{false}, bad_sample{false};
+    std::thread audio([&] {
+        while (!stop) {
+            for (auto& channel : t.play(points)) { // always all the voices
+                for (double sample : channel) {
+                    bad_sample = bad_sample || !(std::abs(sample) <= 100);
+                }
+            }
+        }
+    });
+    for (int i = 0; i < 2000; i++) {
+        t.call_max_method("inputchanged", i % inlets, 1 + i % 5);
+        t.call_max_method("multichanneloutputs", 0, 0);
+    }
+    for (int inlet = 0; inlet < inlets; inlet++) {
+        t.call_max_method("inputchanged", inlet, usual_channels);
+    }
+    stop = true;
+    audio.join();
+    CHECK(!bad_sample);
+    CHECK(plays(t.play(points), saved, points));
+
+#ifdef TERRAIN_IS_MC // An old chain with more channels than the new layout gets silence in the rest.
+    t.call_max_method("inputchanged", 0, 1);
+    auto out = t.play(points);
+    CHECK(out[out_dim][0] == 0 && out[voices * out_dim - 1][0] == 0);
 #endif
 }
 
@@ -495,6 +545,24 @@ TEST(plot_draws_the_latest_request) {
     CHECK(t.output(signal_outlets).size() < 100);
 }
 
+// A patch may read the dictionary of a plot at any time until the next one is sent.
+TEST(a_plot_stays_complete_until_the_next) {
+    terrain t;
+    auto* rows = plot(t, 3);
+    const auto before = fake::numbers(rows, "0");
+    t.send("plot_interval", {-2., 2., 2., -2., 4, 3, 3});
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // enough to compute it
+    CHECK(rows->order.size() == 3 && fake::numbers(rows, "0") == before);
+    fake::run_clocks();
+    CHECK(rows->order.size() == 3 && fake::numbers(rows, "0") != before);
+}
+
+TEST(plot_with_three_control_dimensions_is_an_error) {
+    terrain t({3, out_dim, 0.1, 32, 16, buffer_size});
+    t.send("plot_interval", {-1., 1., 1., -1., 4, 3, 0});
+    CHECK(fake::wait_until([&] { return fake::posted("error: plot_interval: "); }));
+}
+
 TEST(plot_multi_channel) {
     terrain t;
     t.set("plot_multi_channel", true);
@@ -635,17 +703,91 @@ TEST(new_and_gpu_while_playing_and_training) {
 
 TEST(new_ends_the_training_in_progress) {
     terrain t;
-    t.set("enable_terrain", true);
     auto file = t.save("first");
     checkpoint first(file);
-    t.send("dictionary", {make_dataset()});
-    t.set("training_epoch", 1000000);
-    t.send("train");
-    CHECK(fake::wait_until([&] { return !plays(t.play(points), first, points); })); // it is training
-
+    t.train_without_end();
     t.send("new", {file});
-    t.finish_training(0);
+    CHECK(plays(t.play(points), first, points)); // at once
+    const size_t messages = t.output(signal_outlets + 1).size();
+    CHECK(fake::wait_until([&] { return t.output(signal_outlets + 1).size() > messages; })); // the loss so far
+    CHECK(int(t.last_log("epoch")[0]) < 100000000);
     CHECK(plays(t.play(points), first, points));
+}
+
+TEST(playing_goes_on_while_training) {
+    terrain t;
+    t.train_without_end();
+
+    // The latents follow the control points in every single buffer,
+    const std::vector<point> others = {points[1], points[2], points[0]};
+    int followed = 0;
+    auto last = t.play(others);
+    for (int i = 0; i < 200; i++) {
+        auto next = t.play(i % 2 ? others : points);
+        followed += next != last;
+        last = next;
+    }
+    CHECK(followed == 200);
+
+    // and the training shows while it goes on.
+    int changed = 0;
+    last = t.play(points);
+    for (int i = 0; i < 20; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto next = t.play(points);
+        changed += next != last;
+        last = next;
+    }
+    CHECK(changed >= 15);
+}
+
+TEST(what_plays_after_training_is_what_is_saved) {
+    terrain t;
+    t.set("enable_terrain", true);
+    t.send("dictionary", {make_dataset()});
+    t.train();
+    checkpoint trained(t.save("trained"));
+    CHECK(plays(t.play(points), trained, points));
+    t.train();
+    CHECK(!plays(t.play(points), trained, points));
+}
+
+TEST(checkpoints_while_training_are_complete) {
+    terrain t;
+    t.train_without_end();
+    for (int i = 0; i < 20; i++) {
+        checkpoint saved(t.save("during"));
+        for (float value : saved.latent(points[0])) {
+            CHECK(std::isfinite(value));
+        }
+    }
+    CHECK(!fake::posted("error"));
+}
+
+TEST(deleting_while_training_does_not_wait_for_the_end) {
+    auto t = std::make_unique<terrain>();
+    t->train_without_end();
+    const auto start = std::chrono::steady_clock::now();
+    t.reset();
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
+
+TEST(every_train_message_reports_its_own_loss) {
+    terrain t;
+    t.send("dictionary", {make_dataset()});
+    fake::run_clocks();
+    for (int i = 0; i < 5; i++) {
+        t.send("train");
+    }
+    t.wait_for_epoch(50);
+    values epochs;
+    std::set<double> losses;
+    for (auto& message : t.output(signal_outlets + 1)) {
+        if (std::string(message[0]) == "epoch") epochs.push_back(double(message[1]));
+        if (std::string(message[0]) == "loss") losses.insert(double(message[1]));
+    }
+    CHECK((epochs == values{0, 10, 20, 30, 40, 50})); // patches show 0 from the start
+    CHECK(losses.size() == 6);
 }
 
 TEST(short_names) {
@@ -668,28 +810,51 @@ TEST(failed_checkpoint_says_why) {
     CHECK(!fake::posted("error saving the model: std::exception"));
 }
 
+static size_t gpu_memory() { return at::detail::getMPSHooks().getCurrentAllocatedMemory(); }
+
 TEST(gpu_on) {
     if (!torch::hasMPS()) {
         SKIP("no GPU");
     }
     terrain t;
     t.set("enable_terrain", true);
-    checkpoint saved(t.save("untrained"));
-    t.set("gpu", true);
     t.send("dictionary", {make_dataset()});
-    t.train();
-    t.train();
-    t.send("new", {0.1, 16, 24});
-    CHECK(t.object().cppn_model->m_model->parameters()[0].is_mps()); // still on the GPU
-    checkpoint second(t.save("second"));
-    auto row = fake::numbers(plot(t, 3), "0");
-    CHECK(near(row[0], second.latent({-1, 1})[3], 1e-3));
-    auto out = t.play(points);
-    for (int d = 0; d < out_dim; d++) {
-        CHECK(near(out[out_channel(0, d)][0], second.latent(points[0])[d], 1e-3));
+    t.set("gpu", true);
+    const float first_loss = t.train();
+    CHECK(gpu_memory() > 0);
+    float loss = first_loss;
+    for (int i = 0; i < 5; i++) {
+        loss = t.train();
     }
-    t.set("gpu", false);
+    CHECK(loss < first_loss);
+
+    // Playing, plotting and saving all use the trained network,
+    checkpoint trained(t.save("trained"));
+    CHECK(plays(t.play(points), trained, points));
+    CHECK(near(fake::numbers(plot(t, 3), "0")[0], trained.latent({-1, 1})[3]));
+
+    // and a new network trains on the GPU too.
+    t.send("new", {0.1, 16, 24});
+    checkpoint second(t.save("second"));
     CHECK(plays(t.play(points), second, points));
+    t.train();
+    CHECK(gpu_memory() > 0);
+    CHECK(!fake::posted("error"));
+}
+
+TEST(gpu_while_training) {
+    if (!torch::hasMPS()) {
+        SKIP("no GPU");
+    }
+    terrain t;
+    t.train_without_end();
+    for (bool gpu : {true, false, true}) {
+        t.set("gpu", gpu);
+        CHECK(fake::wait_until([&] { return !gpu || gpu_memory() > 0; }));
+        auto before = t.play(points);
+        CHECK(fake::wait_until([&] { return t.play(points) != before; })); // goes on
+    }
+    CHECK(!fake::posted("error"));
 }
 
 TEST(gpu_after_new) {

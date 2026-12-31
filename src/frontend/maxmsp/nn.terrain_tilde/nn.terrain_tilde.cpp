@@ -19,8 +19,8 @@ public:
         }
     }
 
-    int in_channel(int, int dimension) const override { return dimension; }
-    int out_channel(int, int dimension) const override { return dimension; }
+    int in_channel(const channel_layout &, int, int dimension) const override { return dimension; }
+    int out_channel(const channel_layout &, int, int dimension) const override { return dimension; }
 };
 
 MIN_EXTERNAL(nn_terrain);

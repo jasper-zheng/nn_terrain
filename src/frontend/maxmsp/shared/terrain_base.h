@@ -1,19 +1,17 @@
 #pragma once
 
-#include "../../../backend/backend.h"
+#include "../../../backend/plotter.h"
+#include "../../../backend/published.h"
+#include "../../../backend/trainer.h"
 
 #include "c74_min.h"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <numeric>
-#include <semaphore>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "min_dictionary.h"
@@ -63,10 +61,7 @@ inline std::string with_extension(const std::string &checkpoint) {
 }
 
 // libtorch's messages go on with a stack trace.
-inline std::string first_line(const std::exception &e) {
-    const std::string text = e.what();
-    return text.substr(0, text.find('\n'));
-}
+inline std::string first_line(const std::string &text) { return text.substr(0, text.find('\n')); }
 
 // The dictionary under a key of another. Throws if there is none.
 inline min_dict sub_dictionary(min_dict &parent, const std::string &key) {
@@ -89,11 +84,23 @@ struct terrain_arguments {
     argument<symbol> checkpoint_path {owner, "checkpoint_path", "If only one argument is given, it should be the path to a model checkpoint."};
 };
 
+// The audio channels that come in, one inlet after another, and how many voices they make.
+struct channel_layout {
+    std::vector<int> inlet_channels; // one each, until Max says otherwise
+    int voices{1};
+
+    int first_channel(int inlet) const { return std::accumulate(inlet_channels.begin(), inlet_channels.begin() + inlet, 0); }
+};
+
 // Everything that nn.terrain~, mc.nn.terrain~ and mcs.nn.terrain~ have in common.
 //
 // An object runs one network for one or more voices. A voice is a control point that comes in and
 // the latent vector that goes out for it. The objects differ only in how they lay voices out over
 // inlets, outlets and audio channels. Each says so by overriding the functions under LAYOUT.
+//
+// Four threads are involved. Messages, attributes and outlets belong to Max's main thread. Audio runs on another.
+// Training and plotting each have their own, inside m_trainer and m_plotter. The audio thread only gets to see
+// what the main thread and training publish for it, see published.h.
 //
 // T is the object's own class, with an `external_name` and a `bundle_id` (as in its CMakeLists.txt).
 // Its constructor calls setup(). operator_type is Min's vector_operator<> or mc_operator<>.
@@ -113,18 +120,18 @@ public:
     ~terrain_base();
 
     // LAYOUT
-    virtual void create_signal_ports() = 0;                     // calls add_inlet() and add_outlet()
-    virtual int in_channel(int voice, int dimension) const = 0; // the audio channel of a control dimension, or -1 if it has none
-    virtual int out_channel(int voice, int dimension) const = 0; // the audio channel of a latent dimension
+    virtual void create_signal_ports() = 0; // calls add_inlet() and add_outlet()
+
+    // The audio channels of a control dimension (-1 if it has none) and of a latent dimension. For the audio thread.
+    virtual int in_channel(const channel_layout &layout, int voice, int dimension) const = 0;
+    virtual int out_channel(const channel_layout &layout, int voice, int dimension) const = 0;
 
     // Max's questions about multichannel cables, for objects with an mc_operator<>.
     // The second returns whether the outlets' channel counts may have changed.
     virtual long outlet_channels(long outlet) { return 1; }
     virtual bool inlet_channels_changed(long inlet, long channels) { return false; }
 
-    // Audio channels come one inlet after another. An inlet has one until Max says otherwise.
-    std::vector<int> m_inlet_channels;
-    int first_channel(int inlet) const { return std::accumulate(m_inlet_channels.begin(), m_inlet_channels.begin() + inlet, 0); }
+    published<const channel_layout> m_layout{std::make_shared<channel_layout>()};
 
     // INLETS OUTLETS
     // Signal outlets come first, then the plot outlet and the log outlet.
@@ -137,53 +144,44 @@ public:
     outlet<>& log_outlet() { return *m_outlets[m_outlets.size()-1]; }
 
     // BACKEND
-    std::unique_ptr<FCPPN> cppn_model;
+    std::unique_ptr<terrain_trainer> m_trainer; // has the network
+    std::unique_ptr<terrain_plotter> m_plotter;
 
     bool cppn_init = false;
 
     int m_in_dim{2}, m_out_dim{8}; // fixed, because the inlets and outlets depend on them
-    int m_cmax{128}, m_mapping_size{256};
-    float m_gauss_scale{0.1};
 
-    void setup(const atoms &args);
+    void setup(const atoms &args, int voices = 1);
     bool ready();
     terrain_shape open_checkpoint(string path, torch::serialize::InputArchive &archive);
-    void create_model(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint);
+    FourierCPPN create_network(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint);
 
     // AUDIO PERFORM
     // Runs the network on one control point per voice every m_buffer_size samples.
-    int m_voices{1};
     int m_buffer_size{2048};
+    std::atomic<bool> m_enabled{false}; // enable_terrain, for the audio thread
+
+    // Only used by the audio thread once audio runs.
+    std::shared_ptr<FourierCPPNImpl> m_live_network;
+    std::shared_ptr<const channel_layout> m_live_layout;
     int m_in_count{0};              // samples since the last run
     std::vector<float> m_points;    // control points, [voice][control dimension]
     std::vector<double> m_held;     // the value that each output channel holds until the next run
 
-    void set_voices(int voices);
+    void clear_voices();
     void operator()(audio_bundle input, audio_bundle output);
     void infer();
-
-    // BACKGROUND THREADS
-    std::atomic<bool> m_should_stop{false};
-    std::unique_ptr<std::thread> m_train_thread, m_plot_thread;
-    std::binary_semaphore m_should_train_lock{0}, m_should_plot_lock{0};
-    std::binary_semaphore m_finish_train_lock{1}, m_finish_plot_lock{1};
-
-    void train_loop();
-    void plot_loop();
 
     // PLOTTING
     min_dict sampled_dict{symbol(true)};
     min_dict terrain_dict{symbol(true)};
     float x_lo_prev{0.0}, x_hi_prev{0.0}, y_lo_prev{0.0}, y_hi_prev{0.0};
     int x_res_prev{0}, y_res_prev{0}, plot_resolution_prev{0};
+    at::Tensor m_plot_points; // of the interval above, {rows, columns, 2}
     void sample_interval(float x_lo, float x_hi, int x_res,
                          float y_lo, float y_hi, int y_res, int c);
     at::Tensor create_sample_tensor();
-
-    // What to plot, for the plot thread. A lock of its own, so the main thread never waits for a plot or for training.
-    std::mutex m_plot_mutex;
-    at::Tensor m_plot_points; // {rows, columns, 2}
-    int m_plot_channel{0};
+    void send_plot(const at::Tensor &values);
 
     // TRAINING DATA
     min_dict training_data = {symbol(true)};
@@ -201,14 +199,14 @@ public:
 
     atoms create_dataset();
 
-    std::atomic<int> total_epochs{0};
-    std::atomic<float> loss_log{0.0f};
+    int m_total_epochs{0};
 
     // ATTRIBUTES AND MESSAGES
     attribute<bool> enable_cppn {this, "enable_terrain", false, title{"Enable Terrain"},
         description{"Enable / disable cppn computation"},
         setter{ MIN_FUNCTION {
-            return {cppn_init && args[0]};
+            m_enabled = cppn_init && args[0];
+            return {m_enabled.load()};
         }}
     };
 
@@ -304,16 +302,17 @@ public:
                 return {};
             }
             min_dict net_args_dict {symbol(true)};
+            const auto network = m_trainer->network().latest();
             int64_t parameter_count = 0;
-            for (const auto &weights : cppn_model->m_model->parameters()) {
+            for (const auto &weights : network->parameters()) {
                 parameter_count += weights.numel();
             }
 
             net_args_dict["input_dimension"] = m_in_dim;
             net_args_dict["output_dimension"] = m_out_dim;
-            net_args_dict["gaussian_scale"] = m_gauss_scale;
-            net_args_dict["number_of_channels"] = m_cmax;
-            net_args_dict["features_size"] = m_mapping_size;
+            net_args_dict["gaussian_scale"] = network->shape.gauss_scale;
+            net_args_dict["number_of_channels"] = network->shape.c_max;
+            net_args_dict["features_size"] = network->shape.mapping_size;
             net_args_dict["number_of_parameters"] = static_cast<int>(parameter_count);
 
             log_outlet().send("summary", "dictionary", net_args_dict.name());
@@ -359,10 +358,10 @@ public:
     };
 
     attribute<bool> cppn_gpu{this, "gpu", false,
-        description{"Enable / disable gpu usage when available"},
+        description{"Enable / disable gpu usage for training when available. Playing and plotting always use the cpu, which is faster for a network of this size and can't be held up by training."},
         setter{ MIN_FUNCTION {
             if (cppn_init){
-                cppn_model->use_gpu(bool(args[0]));
+                m_trainer->use_gpu(bool(args[0]));
             }
             return args;
         }}
@@ -375,7 +374,7 @@ public:
             }
             try {
                 if (args.size() == 3) {
-                    create_model({m_in_dim, m_out_dim, int(args[1]), float(args[0]), int(args[2])}, nullptr);
+                    m_trainer->set_network(create_network({m_in_dim, m_out_dim, int(args[1]), float(args[0]), int(args[2])}, nullptr));
                 } else if (args.size() != 1) {
                     error("wrong number of arguments");
                 } else if (args[0].a_type != c74::max::A_SYM) {
@@ -388,11 +387,11 @@ public:
                         error(path + " has " + std::to_string(shape.in_dim) + " control and " + std::to_string(shape.out_dim)
                               + " latent dimensions, but this terrain has " + std::to_string(m_in_dim) + " and " + std::to_string(m_out_dim));
                     }
-                    create_model(shape, &archive);
+                    m_trainer->set_network(create_network(shape, &archive));
                 }
                 cout << "terrain setup finished" << endl;
             } catch (const std::exception &e) {
-                cerr << "new: " << first_line(e) << endl;
+                cerr << "new: " << first_line(e.what()) << endl;
             }
             return {};
         }
@@ -415,28 +414,31 @@ public:
                     return {};
                 }
             }
-            m_should_train_lock.release();
+            m_trainer->train({epoch_per_cycle, batch_size, lr});
             return {};
         }
     };
 
-    // Sends what the background threads finished. Only the main thread may use the outlets.
-    timer<timer_options::defer_delivery> m_train_timer { this,
+    // Sends what training and plotting finished.
+    timer<timer_options::defer_delivery> m_result_timer { this,
         MIN_FUNCTION {
-            if (m_finish_train_lock.try_acquire()) {
-                log_outlet().send("loss", loss_log.load());
-                log_outlet().send("epoch", total_epochs.load());
-            }
-            if (m_finish_plot_lock.try_acquire()) {
-                atom count = c74::max::dictionary_getentrycount(terrain_dict.m_instance);
-                if (count == 0){
-                    m_train_timer.delay(100);
-                    return {};
+            for (const auto &result : m_trainer->take_results()) {
+                if (!result.error.empty()) {
+                    cerr << "train: " << first_line(result.error) << endl;
+                    continue;
                 }
-                sampled_dict.touch();
-                plot_outlet().send("dictionary", sampled_dict.name());
+                m_total_epochs += result.epochs;
+                log_outlet().send("loss", result.loss);
+                log_outlet().send("epoch", m_total_epochs);
             }
-            m_train_timer.delay(100);
+            if (const auto plot = m_plotter->take_result()) {
+                if (!plot->error.empty()) {
+                    cerr << "plot_interval: " << first_line(plot->error) << endl;
+                } else {
+                    send_plot(plot->values);
+                }
+            }
+            m_result_timer.delay(100);
             return {};
         }
     };
@@ -475,10 +477,10 @@ public:
             const std::string folder = std::to_string(external_path);
             const std::string saved_name = with_extension(std::to_string(saving_name));
             try {
-                cppn_model->save((std::filesystem::path(folder) / saved_name).string(), {m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size});
+                save_checkpoint(*m_trainer->network().latest(), (std::filesystem::path(folder) / saved_name).string());
                 cout << saved_name << " saved to: " << folder << endl;
             } catch (const std::exception &e) {
-                cerr << "error saving the model: " << first_line(e) << endl;
+                cerr << "error saving the model: " << first_line(e.what()) << endl;
             }
             return {};
         }
@@ -491,10 +493,10 @@ public:
 // (checkpoint_path)
 // (control_dim, latent_dim, [gauss_scale, [network_channel, [feature_size, [buffer_size]]]])
 template <class T, class operator_type>
-void terrain_base<T, operator_type>::setup(const atoms &args) {
+void terrain_base<T, operator_type>::setup(const atoms &args, int voices) {
     using c74::max::A_LONG, c74::max::A_FLOAT, c74::max::A_SYM;
     torch::serialize::InputArchive archive;
-    terrain_shape shape{m_in_dim, m_out_dim, m_cmax, m_gauss_scale, m_mapping_size};
+    terrain_shape shape;
 
     if (args.empty()) {
         return;
@@ -559,17 +561,20 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
         return;
     }
 
-    cppn_model = std::make_unique<FCPPN>();
-    create_model(shape, args.size() == 1 ? &archive : nullptr);
+    m_trainer = std::make_unique<terrain_trainer>(create_network(shape, args.size() == 1 ? &archive : nullptr));
+    m_plotter = std::make_unique<terrain_plotter>();
     m_in_dim = shape.in_dim;
     m_out_dim = shape.out_dim;
     cppn_init = true;
 
     create_signal_ports();
-    m_inlet_channels.assign(m_inlets.size(), 1);
     add_outlet("(dictionary) plotted interval", "dictionary");
     add_outlet("(message) logging information, route option: summary, dataset, dataset_length, epoch, loss", "message");
-    set_voices(m_voices);
+
+    m_layout.publish(std::make_shared<channel_layout>(channel_layout{std::vector<int>(m_inlets.size(), 1), voices}));
+    m_live_layout = m_layout.latest();
+    m_live_network = m_trainer->network().latest();
+    clear_voices();
 
     external_path = package_folder(T::bundle_id);
 
@@ -581,22 +586,12 @@ void terrain_base<T, operator_type>::setup(const atoms &args) {
     dataset_info_dict["coordinates"] = dataset_co_dict;
     dataset_info_dict["latents"] = dataset_lt_dict;
 
-    m_train_thread = std::make_unique<std::thread>([this] { train_loop(); });
-    m_plot_thread = std::make_unique<std::thread>([this] { plot_loop(); });
-
-    m_train_timer.delay(200);
+    m_result_timer.delay(200);
 }
 
 template <class T, class operator_type>
 terrain_base<T, operator_type>::~terrain_base() {
-    m_should_stop = true;
-    if (m_train_thread){
-        m_train_thread->join();
-    }
-    if (m_plot_thread){
-        m_plot_thread->join();
-    }
-    m_train_timer.stop();
+    m_result_timer.stop();
 
     terrain_dict.clear();
     latent_dict.clear();
@@ -627,41 +622,41 @@ terrain_shape terrain_base<T, operator_type>::open_checkpoint(string path, torch
         return {read("m_in_dim").toInt(), read("m_out_dim").toInt(), read("m_cmax").toInt(),
                 read("m_gauss_scale").toFloat(), read("m_mapping_size").toInt()};
     } catch (const std::exception &e) {
-        throw std::runtime_error("can't load " + path + ": " + first_line(e));
+        throw std::runtime_error("can't load " + path + ": " + first_line(e.what()));
     }
 }
 
-// Swaps in a new network, with a checkpoint's weights if given. If this throws, the old network stays.
+// Makes a network, with a checkpoint's weights if given. Throws if it can't, or if the network can't run.
 template <class T, class operator_type>
-void terrain_base<T, operator_type>::create_model(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint) {
-    FourierCPPN model(shape.in_dim, shape.out_dim, shape.c_max, shape.gauss_scale, shape.mapping_size);
+FourierCPPN terrain_base<T, operator_type>::create_network(const terrain_shape &shape, torch::serialize::InputArchive *checkpoint) {
+    FourierCPPN network(shape);
     if (checkpoint) {
-        model->load(*checkpoint);
+        network->load(*checkpoint);
     }
-    model->eval();
-    model->forward(torch::ones({1, shape.in_dim}, torch::kFloat)); // throws if the network can't run
-    cppn_model->set_model(model);
-
-    m_cmax = shape.c_max;
-    m_gauss_scale = shape.gauss_scale;
-    m_mapping_size = shape.mapping_size;
+    network->forward(torch::ones({1, shape.in_dim}, torch::kFloat));
+    return network;
 }
 
 // AUDIO PERFORM
 
 // Every output channel is silent until the next run of the network.
 template <class T, class operator_type>
-void terrain_base<T, operator_type>::set_voices(int voices) {
-    m_voices = voices;
-    m_points.assign(m_voices * m_in_dim, 0.0f);
-    m_held.assign(m_voices * m_out_dim, 0.0);
+void terrain_base<T, operator_type>::clear_voices() {
+    m_points.assign(m_live_layout->voices * m_in_dim, 0.0f);
+    m_held.assign(m_live_layout->voices * m_out_dim, 0.0);
 }
 
 template <class T, class operator_type>
 void terrain_base<T, operator_type>::operator()(audio_bundle input, audio_bundle output) {
-    if (!cppn_init || !enable_cppn) {
+    if (!m_enabled) {
         output.clear();
         return;
+    }
+
+    const int voices = m_live_layout->voices;
+    m_layout.update(m_live_layout);
+    if (m_live_layout->voices != voices) {
+        clear_voices();
     }
 
     m_in_count += static_cast<int>(input.frame_count());
@@ -669,9 +664,9 @@ void terrain_base<T, operator_type>::operator()(audio_bundle input, audio_bundle
         m_in_count %= m_buffer_size;
 
         // each control point is the first sample of this signal vector
-        for (int v(0); v < m_voices; v++){
+        for (int v(0); v < m_live_layout->voices; v++){
             for (int d(0); d < m_in_dim; d++){
-                const int channel = in_channel(v, d);
+                const int channel = in_channel(*m_live_layout, v, d);
                 const bool exists = channel >= 0 && channel < input.channel_count();
                 m_points[v * m_in_dim + d] = exists ? static_cast<float>(*input.samples(channel)) : 0.0f;
             }
@@ -679,39 +674,33 @@ void terrain_base<T, operator_type>::operator()(audio_bundle input, audio_bundle
         infer();
     }
 
+    // While Max rebuilds the signal chain, the old chain can still have more channels than the new layout.
     for (int c(0); c < output.channel_count(); c++) {
-        std::fill_n(output.samples(c), output.frame_count(), m_held[c]);
+        std::fill_n(output.samples(c), output.frame_count(), c < (int)m_held.size() ? m_held[c] : 0.0);
     }
 }
 
-// Runs the network on m_points and holds the result.
+// Runs the latest network on m_points and holds the result.
 template <class T, class operator_type>
 void terrain_base<T, operator_type>::infer() {
-    // NON-BLOCKING: never stall the audio thread. If training currently holds the
-    // model, bail out and keep holding the previous latents.
-    std::unique_lock<std::mutex> model_lock(cppn_model->m_model_mutex, std::try_to_lock);
-    if (!model_lock.owns_lock()){
-        return;
-    }
+    m_trainer->network().update(m_live_network);
 
     c10::InferenceMode guard; // no autograd graph is built on the audio thread
 
-    at::Tensor latents; // {m_voices, m_out_dim}
+    const int voices = m_live_layout->voices;
+    at::Tensor latents; // {voices, m_out_dim}
     try {
-        at::Tensor points = torch::from_blob(m_points.data(), {m_voices, m_in_dim}, torch::kFloat)
-                                .to(cppn_model->m_device);
-        latents = cppn_model->m_model->forward(points);
-        latents = latents.clamp_min(-100.0f).clamp_max(100.0f).to(torch::kCPU).contiguous();
+        at::Tensor points = torch::from_blob(m_points.data(), {voices, m_in_dim}, torch::kFloat);
+        latents = m_live_network->forward(points).clamp_min(-100.0f).clamp_max(100.0f).contiguous();
     } catch (const std::exception &e) {
         cout << e.what() << endl;
         return;
     }
-    model_lock.unlock();
 
     const float *values = latents.template data_ptr<float>();
-    for (int v(0); v < m_voices; v++){
+    for (int v(0); v < voices; v++){
         for (int d(0); d < m_out_dim; d++){
-            m_held[out_channel(v, d)] = values[v * m_out_dim + d];
+            m_held[out_channel(*m_live_layout, v, d)] = values[v * m_out_dim + d];
         }
     }
 }
@@ -833,7 +822,7 @@ atoms terrain_base<T, operator_type>::create_dataset() {
     };
 
     log_outlet().send("dataset_length", static_cast<float>(dataset_len));
-    cppn_model->set_dataset(training_coords, training_latents);
+    m_trainer->set_dataset(training_coords, training_latents);
     dataset_updated = false;
 
     return {{
@@ -851,66 +840,32 @@ atoms terrain_base<T, operator_type>::create_dataset() {
     }};
 }
 
-template <class T, class operator_type>
-void terrain_base<T, operator_type>::train_loop() {
-    while (!m_should_stop) {
-        if (m_should_train_lock.try_acquire_for(std::chrono::milliseconds(100))) {
-            try {
-                loss_log = cppn_model->train_for(epoch_per_cycle, batch_size, lr);
-                total_epochs += epoch_per_cycle;
-                m_finish_train_lock.release();
-            } catch (const std::exception &e) {
-                cerr << e.what() << endl;
-            }
-        }
-    }
-}
-
 // PLOTTING
 
+// Fills the plot dictionary, {row: values} or {row: {channel: values}}, and sends it.
 template <class T, class operator_type>
-void terrain_base<T, operator_type>::plot_loop() {
-    while (!m_should_stop) {
-        if (m_should_plot_lock.try_acquire_for(std::chrono::milliseconds(100))) {
-            while (m_should_plot_lock.try_acquire()) {} // only draw the latest of the requests so far
-            std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
-            at::Tensor points = m_plot_points;
-            const int c = m_plot_channel;
-            plot_lock.unlock();
+void terrain_base<T, operator_type>::send_plot(const at::Tensor &values) {
+    const int64_t channels = values.size(1), columns = values.size(2);
+    auto append_channel = [&](min_dict &to, int64_t key, int64_t row, int64_t channel) {
+        const float *first = values.data_ptr<float>() + (row * channels + channel) * columns;
+        atoms list(first, first + columns);
+        c74::max::dictionary_appendatoms(to.m_instance, symbol(std::to_string(key)), list.size(), &list[0]);
+    };
 
-            terrain_dict.clear();
-            std::unique_lock<std::mutex> model_lock(cppn_model->m_model_mutex);
-            c10::InferenceMode guard; // plotting only needs forward; skip autograd
-            bool multi_channel = plot_colour && c + 4 <= m_out_dim;
-
-            // one latent channel of a row of points
-            auto append_channel = [](min_dict &to, int key, const at::Tensor &latents, int channel) {
-                at::Tensor values = latents.index({torch::indexing::Slice(), channel}).to(torch::kCPU).contiguous();
-                atoms result(values.data_ptr<float>(), values.data_ptr<float>() + values.numel());
-                c74::max::dictionary_appendatoms(to.m_instance, symbol(key), result.size(), &result[0]);
-            };
-            try {
-                points = points.to(cppn_model->m_device);
-                for (int i(0); i < points.size(0); i++){ // y
-                    at::Tensor tensor_in = points.index({i});
-                    at::Tensor tensor_out = cppn_model->m_model->forward(tensor_in).to(torch::kFloat);
-                    if (multi_channel){
-                        min_dict row_dict = {};
-                        for (int j(0); j < 4; j++){
-                            append_channel(row_dict, j, tensor_out, c+j);
-                        }
-                        terrain_dict[std::to_string(i)] = row_dict;
-                    } else {
-                        append_channel(terrain_dict, i, tensor_out, c);
-                    }
-                }
-                m_finish_plot_lock.release();
-            } catch (const std::exception &e) {
-                cerr << e.what() << endl;
+    terrain_dict.clear();
+    for (int64_t row(0); row < values.size(0); row++){
+        if (channels == 1){
+            append_channel(terrain_dict, row, row, 0);
+        } else {
+            min_dict row_dict = {};
+            for (int64_t channel(0); channel < channels; channel++){
+                append_channel(row_dict, channel, row, channel);
             }
-            model_lock.unlock();
+            terrain_dict[std::to_string(row)] = row_dict;
         }
     }
+    sampled_dict.touch();
+    plot_outlet().send("dictionary", sampled_dict.name());
 }
 
 template <class T, class operator_type>
@@ -925,9 +880,7 @@ void terrain_base<T, operator_type>::sample_interval(float x_lo, float x_hi, int
         x_res_prev = x_res;
         y_res_prev = y_res;
         plot_resolution_prev = plot_resolution;
-        at::Tensor points = create_sample_tensor();
-        std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
-        m_plot_points = points;
+        m_plot_points = create_sample_tensor();
     }
     if (c < 0 || c >= m_out_dim){
         cerr << "latent channel out of range" << endl;
@@ -936,10 +889,8 @@ void terrain_base<T, operator_type>::sample_interval(float x_lo, float x_hi, int
     if (!m_plot_points.defined() || m_plot_points.numel() == 0){
         return;
     }
-    std::unique_lock<std::mutex> plot_lock(m_plot_mutex);
-    m_plot_channel = c;
-    plot_lock.unlock();
-    m_should_plot_lock.release();
+    const bool multi_channel = plot_colour && c + 4 <= m_out_dim;
+    m_plotter->request({m_trainer->network().latest(), m_plot_points, c, multi_channel ? 4 : 1});
 }
 
 // The points of the current interval, or an undefined tensor if its size makes no sense.

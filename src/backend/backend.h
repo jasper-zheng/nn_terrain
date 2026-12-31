@@ -10,46 +10,32 @@
 #include <vector>
 
 
-class LatentDataset : public torch::data::datasets::Dataset<LatentDataset> {
-private:
-    torch::Tensor data, targets;
-    
-public:
-    // Constructor
-    LatentDataset(torch::Tensor data, torch::Tensor targets)
-        : data(data), targets(targets) {}
-    
-    // Get size of dataset
-    torch::optional<size_t> size() const override {
-        return data.size(0);
-    }
-
-    // Get a single data sample
-    torch::data::Example<> get(size_t index) override {
-        return {data[index], targets[index]};
-    }
+// The sizes of a terrain's network. They are saved with it in a checkpoint.
+struct terrain_shape {
+    int in_dim{2}, out_dim{8}, c_max{128};
+    float gauss_scale{0.1f};
+    int mapping_size{256};
 };
 
 struct FourierCPPNImpl : torch::nn::Module {
     
-    FourierCPPNImpl(int in_dim, int out_dim, int c_max, float gauss_scale, int mapping_size) :
-        fc_in_linear(torch::nn::Linear(in_dim, c_max)),
-        fc_in_gau(torch::nn::Linear(mapping_size*2, c_max)),
-        fc2(torch::nn::Linear(c_max, c_max)),
-        fc3(torch::nn::Linear(c_max, c_max)),
-        fc4(torch::nn::Linear(c_max, c_max)),
-        fc_out(torch::nn::Linear(c_max, out_dim)),
+    FourierCPPNImpl(const terrain_shape &shape) :
+        shape(shape),
+        fc_in_linear(torch::nn::Linear(shape.in_dim, shape.c_max)),
+        fc_in_gau(torch::nn::Linear(shape.mapping_size*2, shape.c_max)),
+        fc2(torch::nn::Linear(shape.c_max, shape.c_max)),
+        fc3(torch::nn::Linear(shape.c_max, shape.c_max)),
+        fc4(torch::nn::Linear(shape.c_max, shape.c_max)),
+        fc_out(torch::nn::Linear(shape.c_max, shape.out_dim)),
         prelu1(torch::nn::PReLU()),
         prelu2(torch::nn::PReLU()),
         prelu3(torch::nn::PReLU()),
         prelu4(torch::nn::PReLU()),
         two_pi(torch::tensor(2 * M_PI)),
-        B_T(torch::normal(0, gauss_scale, {mapping_size, in_dim}).transpose(0, 1))
+        B_T(torch::normal(0, shape.gauss_scale, {shape.mapping_size, shape.in_dim}).transpose(0, 1))
     {
         // Construct and register submodules.
-        gauss = gauss_scale;
-        
-        if (gauss == 0.0f) {
+        if (shape.gauss_scale == 0.0f) {
             register_module("fc_in_linear", fc_in_linear);
         } else {
             register_module("fc_in_gau", fc_in_gau);
@@ -67,7 +53,7 @@ struct FourierCPPNImpl : torch::nn::Module {
     }
 
     torch::Tensor forward(torch::Tensor x) {
-        if (gauss > 0.0f) {
+        if (shape.gauss_scale > 0.0f) {
             x = torch::matmul(two_pi * x, B_T);
             x = torch::cat({x.sin(), x.cos()}, 1);
             x = prelu1(fc_in_gau(x));
@@ -82,13 +68,30 @@ struct FourierCPPNImpl : torch::nn::Module {
         return x;
     }
     
-    float gauss;
+    // A separate network with the same weights. It starts out tiny, because giving a large network its random
+    // weights takes much longer than the copy.
+    std::shared_ptr<FourierCPPNImpl> copy(torch::Device device) const {
+        auto result = std::make_shared<FourierCPPNImpl>(terrain_shape{1, 1, 1, shape.gauss_scale, 1});
+        result->shape = shape;
+        auto take = [&](const std::vector<torch::Tensor> &to, const std::vector<torch::Tensor> &from) {
+            for (size_t i(0); i < from.size(); i++) {
+                to[i].set_data(from[i].detach().to(device, from[i].scalar_type(), /*non_blocking=*/false, /*copy=*/true));
+            }
+        };
+        take(result->parameters(), parameters());
+        take(result->buffers(), buffers());
+        return result;
+    }
+
+    terrain_shape shape;
     torch::nn::Linear fc_in_linear{nullptr}, fc_in_gau{nullptr}, fc2{nullptr}, fc3{nullptr}, fc4{nullptr}, fc_out{nullptr};
     torch::nn::PReLU prelu1{nullptr}, prelu2{nullptr}, prelu3{nullptr}, prelu4{nullptr};
     torch::Tensor two_pi{nullptr}, B_T{nullptr};
 };
 TORCH_MODULE(FourierCPPN);
 
+// Throws if it can't write the file.
+void save_checkpoint(const FourierCPPNImpl &network, const std::string &path);
 
 
 class Backend {
@@ -106,39 +109,3 @@ public:
   bool is_loaded();
   void use_gpu(bool value);
 };
-
-// The sizes of a terrain's network. They are saved with it in a checkpoint.
-struct terrain_shape {
-    int in_dim, out_dim, c_max;
-    float gauss_scale;
-    int mapping_size;
-};
-
-// A terrain's network, and what it takes to train it. Lives as long as the Max object, which can swap in
-// another network at any time. The audio, training, plotting and main threads all use it, and
-// m_model_mutex guards everything in it.
-class FCPPN {
-public:
-    FourierCPPN m_model{nullptr};
-    std::mutex m_model_mutex;
-    c10::DeviceType m_device;
-
-    FCPPN();
-
-    void set_model(FourierCPPN model);
-    void set_dataset(torch::Tensor coords, torch::Tensor latents);
-    void use_gpu(bool value);
-    void save(const std::string &path, const terrain_shape &shape);
-    float train_for(int epochs, int batch_size, double lr);
-
-private:
-    std::unique_ptr<torch::optim::Adam> m_optimizer;
-    torch::Tensor m_coords, m_latents; // {points, dimensions}
-
-    void reset_optimizer();
-};
-
-
-
-
-
