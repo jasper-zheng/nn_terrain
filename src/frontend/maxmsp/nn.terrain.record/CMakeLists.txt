@@ -24,7 +24,7 @@ include_directories(
 set(
 SOURCE_FILES
 	nn.terrain.record.cpp
-    	"../shared/circular_buffer.h"
+    	"trajectory_recorder.h"
 	"../shared/utils.h"
 	"../shared/min_path.h"
 	"../shared/min_dictionary.h"
@@ -35,7 +35,7 @@ add_library(
 	${PROJECT_NAME} 
 	MODULE
 	${SOURCE_FILES}
-    	"../shared/circular_buffer.h"
+    	"trajectory_recorder.h"
 	"../shared/utils.h"
 	"../shared/min_path.h"
 	"../shared/min_dictionary.h"
